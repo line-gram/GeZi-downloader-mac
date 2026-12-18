@@ -1,0 +1,31 @@
+name: Build & Test macOS App
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run Tests
+        run: swift test --scratch-path /tmp/gezi-mac-build
+
+      - name: Build Signed App & DMG
+        run: |
+          chmod +x scripts/build_app.sh
+          ./scripts/build_app.sh
+
+      - name: Upload DMG Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GeZi-macOS-arm64
+          path: |
+            dist/GeZi-v2.4.5-macOS-arm64.dmg
+            dist/GeZi-v2.4.5-macOS-arm64.dmg.sha256
