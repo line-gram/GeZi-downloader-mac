@@ -9,7 +9,8 @@ public final class GeZiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         MenuBarController.shared.setup(appState: AppState.shared)
 
         DispatchQueue.main.async {
-            if let mainWindow = NSApp.windows.first(where: { !($0 is NSPanel) }) {
+            if let mainWindow = NSApp.windows.first(where: { !($0 is NSPanel) && $0.identifier?.rawValue != "GeZiWebLoginWindow" }) {
+                mainWindow.identifier = NSUserInterfaceItemIdentifier("GeZiMainWindow")
                 mainWindow.delegate = self
                 mainWindow.title = "鸽子下载"
                 mainWindow.setContentSize(NSSize(width: 1080, height: 720))
@@ -21,7 +22,9 @@ public final class GeZiAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
 
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag {
-            NSApp.windows.first(where: { !($0 is NSPanel) })?.makeKeyAndOrderFront(nil)
+            let win = NSApp.windows.first(where: { $0.identifier?.rawValue == "GeZiMainWindow" })
+                ?? NSApp.windows.first(where: { !($0 is NSPanel) && $0.identifier?.rawValue != "GeZiWebLoginWindow" })
+            win?.makeKeyAndOrderFront(nil)
         }
         return true
     }

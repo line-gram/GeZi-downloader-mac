@@ -55,6 +55,8 @@ public final class WebLoginWindowController: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
+        win.isReleasedWhenClosed = false
+        win.identifier = NSUserInterfaceItemIdentifier("GeZiWebLoginWindow")
         win.title = "\(panKind.displayName) · 内嵌网页登录"
         win.contentView = container
         win.center()
@@ -190,10 +192,12 @@ public final class WebLoginWindowController: NSObject, NSWindowDelegate {
     }
 
     private func finishLogin(credential: String, meta: [String: String]) {
+        guard !completed else { return }
         completed = true
         pollTimer?.invalidate()
         pollTimer = nil
         let cb = onComplete
+        onComplete = nil
         closeCurrent()
         cb?(credential, meta)
     }
@@ -201,16 +205,43 @@ public final class WebLoginWindowController: NSObject, NSWindowDelegate {
     private func closeCurrent() {
         pollTimer?.invalidate()
         pollTimer = nil
-        window?.delegate = nil
-        window?.close()
+        if let wv = webView {
+            wv.stopLoading()
+            wv.navigationDelegate = nil
+            wv.uiDelegate = nil
+            webView = nil
+        }
+        statusLabel = nil
+        onComplete = nil
+
+        guard let win = window else { return }
         window = nil
-        webView = nil
+        win.delegate = nil
+        win.orderOut(nil)
+        win.close()
+        // Keep a strong ref through the current CA transaction / close transform animation
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            _ = win
+        }
     }
 
     public func windowWillClose(_ notification: Notification) {
         pollTimer?.invalidate()
         pollTimer = nil
-        webView = nil
-        window = nil
+        if let wv = webView {
+            wv.stopLoading()
+            wv.navigationDelegate = nil
+            wv.uiDelegate = nil
+            webView = nil
+        }
+        statusLabel = nil
+        onComplete = nil
+        if let win = window {
+            window = nil
+            win.delegate = nil
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                _ = win
+            }
+        }
     }
 }

@@ -46,7 +46,8 @@ public final class MenuBarController: NSObject {
 
     @objc private func showMainWindow() {
         NSApp.activate(ignoringOtherApps: true)
-        if let win = NSApp.windows.first(where: { !($0 is NSPanel) }) {
+        if let win = NSApp.windows.first(where: { $0.identifier?.rawValue == "GeZiMainWindow" })
+            ?? NSApp.windows.first(where: { !($0 is NSPanel) && $0.identifier?.rawValue != "GeZiWebLoginWindow" }) {
             win.makeKeyAndOrderFront(nil)
         }
     }
@@ -81,6 +82,7 @@ public final class MiniFloatingWindowController {
                 backing: .buffered,
                 defer: false
             )
+            p.isReleasedWhenClosed = false
             p.title = "鸽子悬浮窗"
             p.isFloatingPanel = true
             p.level = .floating
