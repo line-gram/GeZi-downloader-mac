@@ -73,9 +73,10 @@ public struct DownloadJobRequest: Sendable {
 }
 
 public final class FusionDownloadEngine: @unchecked Sendable {
-    public let rateLimiter: GlobalRateLimiter
+    private let rateLimiterRef: GlobalRateLimiter
     private let session: URLSession
     private let noProxySession: URLSession
+    private let redirectDelegate = RedirectPreservingDelegate()
 
     private actor ControlState {
         var pausedTasks: Set<String> = []
@@ -94,8 +95,10 @@ public final class FusionDownloadEngine: @unchecked Sendable {
 
     private let control = ControlState()
 
+    public var rateLimiter: GlobalRateLimiter { rateLimiterRef }
+
     public init(rateLimiter: GlobalRateLimiter = GlobalRateLimiter(limitBytesPerSec: 0)) {
-        self.rateLimiter = rateLimiter
+        self.rateLimiterRef = rateLimiter
 
         let cfg = URLSessionConfiguration.ephemeral
         cfg.httpShouldSetCookies = false
@@ -104,7 +107,7 @@ public final class FusionDownloadEngine: @unchecked Sendable {
         cfg.httpMaximumConnectionsPerHost = 256
         cfg.timeoutIntervalForRequest = 30
         cfg.timeoutIntervalForResource = 3600 * 6
-        self.session = URLSession(configuration: cfg)
+        self.session = URLSession(configuration: cfg, delegate: redirectDelegate, delegateQueue: nil)
 
         let noProxyCfg = URLSessionConfiguration.ephemeral
         noProxyCfg.httpShouldSetCookies = false
@@ -114,7 +117,7 @@ public final class FusionDownloadEngine: @unchecked Sendable {
         noProxyCfg.connectionProxyDictionary = [:]
         noProxyCfg.timeoutIntervalForRequest = 30
         noProxyCfg.timeoutIntervalForResource = 3600 * 6
-        self.noProxySession = URLSession(configuration: noProxyCfg)
+        self.noProxySession = URLSession(configuration: noProxyCfg, delegate: redirectDelegate, delegateQueue: nil)
     }
 
     public func requestPause(taskId: String) async {
@@ -128,7 +131,7 @@ public final class FusionDownloadEngine: @unchecked Sendable {
     public func download(
         job: DownloadJobRequest,
         onProgress: @escaping @Sendable (DownloadTaskProgress) -> Void,
-        onRefreshLink: (@Sendable () async throws -> DownloadLink?)? = nil
+        onRefreshLink: (@Sendable (Int?) async throws -> DownloadLink?)? = nil
     ) async throws -> DownloadExecutionOutcome {
         await control.clear(job.taskId)
         let activeSession = job.followSystemProxy ? session : noProxySession
@@ -141,7 +144,8 @@ public final class FusionDownloadEngine: @unchecked Sendable {
         let resumeURL = URL(fileURLWithPath: destURL.path + ".gezi.resume")
 
         var initialLink = job.link
-        if let existing = job.existingResume, !existing.url.isEmpty {
+        // Only fall back to resume snapshot URL/headers if caller did not provide a fresh URL.
+        if initialLink.url.isEmpty, let existing = job.existingResume, !existing.url.isEmpty {
             initialLink.url = existing.url
             if !existing.headers.isEmpty {
                 initialLink.headers = existing.headers
@@ -150,13 +154,12 @@ public final class FusionDownloadEngine: @unchecked Sendable {
         let linkState = LinkBox(link: initialLink)
 
         // Preflight probe
-        let probe = try await preflightProbe(link: initialLink, session: activeSession, onRefreshLink: {
-            if let refreshed = try await onRefreshLink?() {
-                await linkState.update(refreshed)
-                return refreshed
-            }
-            return nil
-        })
+        let probe = try await preflightProbe(
+            link: initialLink,
+            session: activeSession,
+            linkState: linkState,
+            onRefreshLink: onRefreshLink
+        )
 
         let currentLink = await linkState.current()
         let totalBytes = max(probe.totalBytes, max(currentLink.size, job.existingResume?.totalBytes ?? 0))
@@ -238,15 +241,16 @@ public final class FusionDownloadEngine: @unchecked Sendable {
                 // 1s throttled resume snapshot: only if NOT paused and bytes progressed
                 if curBytes > lastSnapshotBytes, !(await control.isPaused(job.taskId)) {
                     let chunks = await planner.snapshotChunks()
+                    let activeLink = await linkState.current()
                     let snap = ResumeSnapshot(
                         taskId: job.taskId,
-                        panKind: currentLink.panKind,
-                        fid: currentLink.fid,
+                        panKind: activeLink.panKind,
+                        fid: activeLink.fid,
                         filename: destURL.lastPathComponent,
                         destinationPath: destURL.path,
                         partFilePath: partURL.path,
-                        url: currentLink.url,
-                        headers: currentLink.headers,
+                        url: activeLink.url,
+                        headers: activeLink.headers,
                         totalBytes: totalBytes,
                         etag: probe.etag,
                         accountFingerprint: job.accountFingerprint,
@@ -368,8 +372,9 @@ public final class FusionDownloadEngine: @unchecked Sendable {
         try await writer.close()
 
         // Optional strict hash verification
-        if job.strictHashVerify && DownloadSizing.trustsExpectedHash(for: currentLink.panKind) {
-            try verifyFileHashIfAvailable(fileURL: partURL, link: currentLink)
+        let finalLink = await linkState.current()
+        if job.strictHashVerify && DownloadSizing.trustsExpectedHash(for: finalLink.panKind) {
+            try verifyFileHashIfAvailable(fileURL: partURL, link: finalLink)
         }
 
         // Atomic move to final destination (resolving filename collisions)
@@ -405,7 +410,7 @@ public final class FusionDownloadEngine: @unchecked Sendable {
         session: URLSession,
         linkState: LinkBox,
         supportsRanges: Bool,
-        onRefreshLink: (@Sendable () async throws -> DownloadLink?)?
+        onRefreshLink: (@Sendable (Int?) async throws -> DownloadLink?)?
     ) async throws {
         while true {
             if await control.isStopped(taskId) || Task.isCancelled {
@@ -452,12 +457,14 @@ public final class FusionDownloadEngine: @unchecked Sendable {
                     }
 
                     if [401, 403, 410, 412].contains(httpResp.statusCode) {
-                        if retries < 2, let onRefreshLink, let refreshed = try await onRefreshLink() {
-                            await linkState.update(refreshed)
+                        if retries < 2, let refreshed = await linkState.refresh(failedLink: link, httpStatus: httpResp.statusCode, using: onRefreshLink) {
+                            _ = refreshed
                             retries += 1
                             continue
                         }
-                        throw DownloadEngineError("直链鉴权失败 (HTTP \(httpResp.statusCode))", httpStatus: httpResp.statusCode)
+                        let host = url.host ?? ""
+                        let suffix = host.isEmpty ? "" : " · \(host)"
+                        throw DownloadEngineError("直链鉴权失败 (HTTP \(httpResp.statusCode)\(suffix))", httpStatus: httpResp.statusCode)
                     }
 
                     if httpResp.statusCode == 429 || httpResp.statusCode >= 500 {
@@ -550,7 +557,8 @@ public final class FusionDownloadEngine: @unchecked Sendable {
     private func preflightProbe(
         link: DownloadLink,
         session: URLSession,
-        onRefreshLink: @Sendable () async throws -> DownloadLink?
+        linkState: LinkBox,
+        onRefreshLink: (@Sendable (Int?) async throws -> DownloadLink?)?
     ) async throws -> (totalBytes: Int64, supportsRanges: Bool, etag: String?) {
         var current = link
         for attempt in 1...2 {
@@ -572,13 +580,17 @@ public final class FusionDownloadEngine: @unchecked Sendable {
                 return (current.size, false, nil)
             }
 
-            if [401, 403, 410, 412].contains(httpResp.statusCode), attempt == 1, let refreshed = try await onRefreshLink() {
+            if [401, 403, 410, 412].contains(httpResp.statusCode),
+               attempt == 1,
+               let refreshed = await linkState.refresh(failedLink: current, httpStatus: httpResp.statusCode, using: onRefreshLink) {
                 current = refreshed
                 continue
             }
 
             guard (200..<300).contains(httpResp.statusCode) || httpResp.statusCode == 416 else {
-                throw DownloadEngineError("预检直链失败 (HTTP \(httpResp.statusCode))", httpStatus: httpResp.statusCode)
+                let host = (httpResp.url ?? url).host ?? ""
+                let suffix = host.isEmpty ? "" : " · \(host)"
+                throw DownloadEngineError("预检直链失败 (HTTP \(httpResp.statusCode)\(suffix))", httpStatus: httpResp.statusCode)
             }
 
             let etag = httpResp.value(forHTTPHeaderField: "ETag")
@@ -674,9 +686,87 @@ public final class FusionDownloadEngine: @unchecked Sendable {
 
 private actor LinkBox {
     private var link: DownloadLink
+    private var lastRefreshAt: Date = .distantPast
+    private var inFlight: Task<DownloadLink?, Never>?
+
     init(link: DownloadLink) { self.link = link }
     func current() -> DownloadLink { link }
-    func update(_ newLink: DownloadLink) { link = newLink }
+
+    func update(_ newLink: DownloadLink) {
+        link = newLink
+        lastRefreshAt = Date()
+    }
+
+    func refresh(
+        failedLink: DownloadLink,
+        httpStatus: Int?,
+        using provider: (@Sendable (Int?) async throws -> DownloadLink?)?
+    ) async -> DownloadLink? {
+        guard let provider else { return nil }
+        if let inFlight {
+            return await inFlight.value
+        }
+        // 3-second reuse window when another concurrent lane already refreshed the link
+        if Date().timeIntervalSince(lastRefreshAt) < 3.0,
+           (failedLink.url != link.url || failedLink.headers != link.headers) {
+            return link
+        }
+        let task = Task<DownloadLink?, Never> {
+            try? await provider(httpStatus)
+        }
+        inFlight = task
+        let result = await task.value
+        inFlight = nil
+        if let result {
+            link = result
+            lastRefreshAt = Date()
+        }
+        return result
+    }
+}
+
+private final class RedirectPreservingDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private static let preservedHeaders = ["User-Agent", "Referer", "Origin", "Accept", "Range"]
+    private static let knownCloudDomains = ["quark.cn", "uc.cn", "alipan.com", "aliyundrive.com", "xunlei.com"]
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        var redirected = request
+        if let original = task.originalRequest {
+            for header in Self.preservedHeaders {
+                if redirected.value(forHTTPHeaderField: header) == nil,
+                   let value = original.value(forHTTPHeaderField: header), !value.isEmpty {
+                    redirected.setValue(value, forHTTPHeaderField: header)
+                }
+            }
+            if let origCookie = original.value(forHTTPHeaderField: "Cookie"), !origCookie.isEmpty,
+               let origHost = (response.url ?? original.url)?.host?.lowercased(),
+               let newHost = redirected.url?.host?.lowercased(),
+               Self.shouldForwardCookie(from: origHost, to: newHost) {
+                redirected.setValue(origCookie, forHTTPHeaderField: "Cookie")
+            } else if let origHost = (response.url ?? original.url)?.host?.lowercased(),
+                      let newHost = redirected.url?.host?.lowercased(),
+                      !Self.shouldForwardCookie(from: origHost, to: newHost) {
+                redirected.setValue(nil, forHTTPHeaderField: "Cookie")
+            }
+        }
+        completionHandler(redirected)
+    }
+
+    private static func shouldForwardCookie(from origHost: String, to newHost: String) -> Bool {
+        if origHost == newHost { return true }
+        for domain in knownCloudDomains {
+            let origMatches = origHost == domain || origHost.hasSuffix(".\(domain)")
+            let newMatches = newHost == domain || newHost.hasSuffix(".\(domain)")
+            if origMatches && newMatches { return true }
+        }
+        return false
+    }
 }
 
 private final class ManagedBool: @unchecked Sendable {

@@ -52,6 +52,9 @@ public final class LiveDownloadTask: ObservableObject, Identifiable {
     public let accountFingerprint: String
     public let sourceShareUrl: String
     public let noSave: Bool
+    public let sharePasscode: String
+    public let shareFid: String
+    public let shareFidToken: String
 
     @Published public var status: TaskStatus
     @Published public var downloadedBytes: Int64
@@ -66,6 +69,7 @@ public final class LiveDownloadTask: ObservableObject, Identifiable {
     @Published public var resumeFilePath: String
 
     public var link: DownloadLink
+    public var linkFetchedAt: Date
     public var savedCleanupFids: [String]
     public var cleanupAccount: PanAccount?
     public var autoRetryRounds: Int = 0
@@ -85,6 +89,10 @@ public final class LiveDownloadTask: ObservableObject, Identifiable {
         accountFingerprint: String,
         sourceShareUrl: String = "",
         noSave: Bool = false,
+        sharePasscode: String = "",
+        shareFid: String = "",
+        shareFidToken: String = "",
+        linkFetchedAt: Date = Date(),
         savedCleanupFids: [String] = [],
         cleanupAccount: PanAccount? = nil,
         status: TaskStatus = .queued,
@@ -98,7 +106,11 @@ public final class LiveDownloadTask: ObservableObject, Identifiable {
         self.accountFingerprint = accountFingerprint
         self.sourceShareUrl = sourceShareUrl
         self.noSave = noSave
+        self.sharePasscode = sharePasscode
+        self.shareFid = shareFid
+        self.shareFidToken = shareFidToken
         self.link = link
+        self.linkFetchedAt = linkFetchedAt
         self.savedCleanupFids = savedCleanupFids
         self.cleanupAccount = cleanupAccount
         self.status = status
@@ -269,6 +281,7 @@ public final class AppState: ObservableObject {
     private var lastClipboardChangeCount: Int = NSPasteboard.general.changeCount
     private var lastClipboardParsedUrl: String = ""
     private var autoRetryTimer: Timer?
+    private var keepAliveTimer: Timer?
 
     private init() {
         let loadedSettings = AtomicFile.decodeJSON(AppSettings.self, from: AppPaths.settingsURL) ?? .default
@@ -278,6 +291,13 @@ public final class AppState: ObservableObject {
         loadPersistedState()
         refreshDiskMedia()
         GeZiTheme.applyAppearance(loadedSettings.themeMode)
+
+        registry.setCredentialUpdateHandler { [weak self] kind, accountKey, freshCookie, refreshedAt in
+            Task { @MainActor [weak self] in
+                self?.applyLiveCredentialUpdate(panKind: kind, accountKey: accountKey, cookie: freshCookie, refreshedAt: refreshedAt)
+            }
+        }
+
         startBackgroundTimers()
 
         Task {
@@ -481,6 +501,25 @@ public final class AppState: ObservableObject {
             activeAccountIds[updated.panKind] = updated.id
         }
         persistAccounts()
+    }
+
+    private func applyLiveCredentialUpdate(panKind: PanKind, accountKey: String, cookie: String, refreshedAt: String?) {
+        let targetIdx: Int? = accounts.firstIndex(where: { $0.id == accountKey })
+            ?? activeAccountIds[panKind].flatMap { activeId in accounts.firstIndex(where: { $0.id == activeId && $0.panKind == panKind }) }
+        guard let idx = targetIdx else { return }
+
+        var changed = false
+        if accounts[idx].credential != cookie {
+            accounts[idx].credential = cookie
+            changed = true
+        }
+        if let refreshedAt, !refreshedAt.isEmpty, accounts[idx].extraMeta["puusRefreshedAt"] != refreshedAt {
+            accounts[idx].extraMeta["puusRefreshedAt"] = refreshedAt
+            changed = true
+        }
+        if changed {
+            persistAccounts()
+        }
     }
 
     public func verifyAllAccounts() async {
@@ -764,14 +803,30 @@ public final class AppState: ObservableObject {
                 saveFolderName: "GeZi"
             )
             let fp = acc?.identityFingerprint ?? "\(kind.rawValue):guest"
+            let savedCleanupSet = Set(resolved.savedCleanupFids)
+            let anyFileMatched = resolved.links.contains { savedCleanupSet.contains($0.fid) }
+            let fetchedAt = Date()
+
             for (idx, link) in resolved.links.enumerated() {
-                let cleanupIds = (idx == resolved.links.count - 1) ? resolved.savedCleanupFids : []
+                let cleanupIds: [String]
+                if anyFileMatched {
+                    cleanupIds = savedCleanupSet.contains(link.fid) ? [link.fid] : []
+                } else {
+                    cleanupIds = (idx == resolved.links.count - 1) ? resolved.savedCleanupFids : []
+                }
+                let matchedShareEntry = (session != nil)
+                    ? entries.first(where: { !$0.isDir && ($0.relativePath == link.outputPath || $0.name == link.filename) })
+                    : nil
                 let task = LiveDownloadTask(
                     link: link,
                     destinationDirectory: settings.downloadDirectory,
                     accountFingerprint: fp,
                     sourceShareUrl: session.map { "\(kind.canonicalShareBase)\($0.shareId)" } ?? "",
                     noSave: noSave,
+                    sharePasscode: session?.passcode ?? "",
+                    shareFid: matchedShareEntry?.fid ?? "",
+                    shareFidToken: matchedShareEntry?.token ?? "",
+                    linkFetchedAt: fetchedAt,
                     savedCleanupFids: cleanupIds,
                     cleanupAccount: acc
                 )
@@ -848,22 +903,40 @@ public final class AppState: ObservableObject {
             hddCap: settings.hddConnectionCap
         )
 
-        let job = DownloadJobRequest(
-            taskId: task.id,
-            link: task.link,
-            destinationDirectory: task.destinationDirectory,
-            accountFingerprint: task.accountFingerprint,
-            sourceShareUrl: task.sourceShareUrl,
-            noSave: task.noSave,
-            connections: conns,
-            isHdd: isHdd,
-            strictHashVerify: settings.strictHashVerify,
-            followSystemProxy: settings.followSystemProxy,
-            existingResume: task.existingResume
-        )
-
         let worker = Task { [weak self] in
             guard let self else { return }
+
+            // Refresh expired/rejected link or sync newest session Cookie before preflight
+            let needsLinkRefresh = task.link.url.isEmpty
+                || (task.lastHttpStatus.map { [401, 403, 410, 412].contains($0) } ?? false)
+                || Date().timeIntervalSince(task.linkFetchedAt) > 240
+            if needsLinkRefresh {
+                if let refreshed = await self.refreshDirectLink(for: task, failedHttpStatus: task.lastHttpStatus) {
+                    task.link = refreshed
+                    task.linkFetchedAt = Date()
+                    task.lastHttpStatus = nil
+                }
+            } else if (task.panKind == .quark || task.panKind == .uc),
+                      let acc = self.activeAccount(for: task.panKind),
+                      let liveCookie = await self.registry.provider(for: task.panKind).liveCredential(for: acc),
+                      !liveCookie.isEmpty {
+                task.link.headers["Cookie"] = liveCookie
+            }
+
+            let job = DownloadJobRequest(
+                taskId: task.id,
+                link: task.link,
+                destinationDirectory: task.destinationDirectory,
+                accountFingerprint: task.accountFingerprint,
+                sourceShareUrl: task.sourceShareUrl,
+                noSave: task.noSave,
+                connections: conns,
+                isHdd: isHdd,
+                strictHashVerify: self.settings.strictHashVerify,
+                followSystemProxy: self.settings.followSystemProxy,
+                existingResume: task.existingResume
+            )
+
             do {
                 let outcome = try await self.engine.download(
                     job: job,
@@ -880,9 +953,8 @@ public final class AppState: ObservableObject {
                             self.upsertPendingResume(from: task)
                         }
                     },
-                    onRefreshLink: {
-                        // Attempt transparent direct-link refresh if share or drive fid is known
-                        return try? await self.refreshDirectLink(for: task)
+                    onRefreshLink: { failedStatus in
+                        return await self.refreshDirectLink(for: task, failedHttpStatus: failedStatus)
                     }
                 )
 
@@ -943,18 +1015,83 @@ public final class AppState: ObservableObject {
         activeWorkers[task.id] = worker
     }
 
-    private func refreshDirectLink(for task: LiveDownloadTask) async throws -> DownloadLink? {
+    private func refreshDirectLink(for task: LiveDownloadTask, failedHttpStatus: Int?) async -> DownloadLink? {
         let provider = registry.provider(for: task.panKind)
-        let acc = activeAccount(for: task.panKind)
-        let entry = PanFileEntry(fid: task.link.fid, name: task.filename, size: task.totalBytes)
-        if !task.sourceShareUrl.isEmpty, let ref = PanUrlParser.parse(task.sourceShareUrl) {
-            let session = try await provider.parseShare(ref, account: acc)
-            let res = try await provider.resolveDownloadLinks(files: [entry], shareSession: session, account: acc, noSave: task.noSave, saveFolderName: "GeZi")
-            return res.links.first
+        var activeAcc = activeAccount(for: task.panKind)
+
+        // Step 1: On auth/anti-hotlink status codes (or proactive refresh), rotate __puus first for Quark/UC
+        if (task.panKind == .quark || task.panKind == .uc),
+           let acc = activeAcc,
+           failedHttpStatus == nil || [401, 403, 412].contains(failedHttpStatus!) {
+            if let refreshedAcc = await provider.forceRefreshSession(for: acc) {
+                applyLiveCredentialUpdate(
+                    panKind: refreshedAcc.panKind,
+                    accountKey: refreshedAcc.id,
+                    cookie: refreshedAcc.credential,
+                    refreshedAt: refreshedAcc.extraMeta["puusRefreshedAt"]
+                )
+                activeAcc = refreshedAcc
+            }
         }
-        if let acc {
-            let res = try await provider.resolveDownloadLinks(files: [entry], shareSession: nil, account: acc, noSave: true, saveFolderName: "GeZi")
-            return res.links.first
+
+        do {
+            // Step 2: Saved files (!noSave) live in the user's own drive — refresh via own fid directly!
+            if !task.noSave, let acc = activeAcc, !task.link.fid.isEmpty {
+                let ownEntry = PanFileEntry(fid: task.link.fid, name: task.filename, size: task.totalBytes)
+                do {
+                    let res = try await provider.resolveDownloadLinks(
+                        files: [ownEntry],
+                        shareSession: nil,
+                        account: acc,
+                        noSave: true,
+                        saveFolderName: "GeZi"
+                    )
+                    if let fresh = res.links.first {
+                        task.link = fresh
+                        task.linkFetchedAt = Date()
+                        log("已自动刷新直链：\(task.filename)", category: "Download")
+                        return fresh
+                    }
+                } catch {
+                    let msg = error.localizedDescription
+                    let isMissing = msg.contains("不存在") || msg.contains("已删除") || (error as? PanApiError)?.httpStatus == 404
+                    if !isMissing || task.sourceShareUrl.isEmpty || task.shareFid.isEmpty {
+                        throw error
+                    }
+                    // Saved temp file disappeared; fall through to re-save from share below
+                }
+            }
+
+            // Step 3: No-save share link (or missing saved file fallback with known shareFid)
+            if !task.sourceShareUrl.isEmpty, var ref = PanUrlParser.parse(task.sourceShareUrl) {
+                if !task.sharePasscode.isEmpty { ref.passcode = task.sharePasscode }
+                let session = try await provider.parseShare(ref, account: activeAcc)
+                let targetFid = !task.shareFid.isEmpty ? task.shareFid : task.link.fid
+                let shareEntry = PanFileEntry(
+                    fid: targetFid,
+                    name: task.filename,
+                    size: task.totalBytes,
+                    token: task.shareFidToken
+                )
+                let res = try await provider.resolveDownloadLinks(
+                    files: [shareEntry],
+                    shareSession: session,
+                    account: activeAcc,
+                    noSave: task.noSave,
+                    saveFolderName: "GeZi"
+                )
+                if let fresh = res.links.first {
+                    task.link = fresh
+                    task.linkFetchedAt = Date()
+                    if !res.savedCleanupFids.isEmpty {
+                        task.savedCleanupFids.append(contentsOf: res.savedCleanupFids)
+                    }
+                    log("已自动刷新直链：\(task.filename)", category: "Download")
+                    return fresh
+                }
+            }
+        } catch {
+            log("刷新直链失败：\(task.filename) — \(error.localizedDescription)", level: "WARN", category: "Download")
         }
         return nil
     }
@@ -1046,6 +1183,7 @@ public final class AppState: ObservableObject {
                 accountFingerprint: snap.accountFingerprint,
                 sourceShareUrl: snap.sourceShareUrl,
                 noSave: snap.noSave,
+                linkFetchedAt: snap.updatedAt,
                 status: .queued,
                 downloadedBytes: snap.downloadedBytes,
                 existingResume: snap
@@ -1115,6 +1253,33 @@ public final class AppState: ObservableObject {
         autoRetryTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.checkAutoRetryTasks()
+            }
+        }
+        keepAliveTimer = Timer.scheduledTimer(withTimeInterval: 900.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                await self?.keepAliveSessionsIfNeeded()
+            }
+        }
+    }
+
+    private func keepAliveSessionsIfNeeded() async {
+        let now = Date()
+        let iso = ISO8601DateFormatter()
+        for acc in accounts where (acc.panKind == .quark || acc.panKind == .uc) && acc.status == .loggedIn {
+            let stale: Bool
+            if let raw = acc.extraMeta["puusRefreshedAt"], let dt = iso.date(from: raw) {
+                stale = now.timeIntervalSince(dt) >= 90 * 60
+            } else {
+                stale = true
+            }
+            guard stale else { continue }
+            if let refreshed = await registry.provider(for: acc.panKind).forceRefreshSession(for: acc) {
+                applyLiveCredentialUpdate(
+                    panKind: refreshed.panKind,
+                    accountKey: refreshed.id,
+                    cookie: refreshed.credential,
+                    refreshedAt: refreshed.extraMeta["puusRefreshedAt"]
+                )
             }
         }
     }

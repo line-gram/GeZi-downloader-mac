@@ -80,7 +80,7 @@ public enum PanKind: String, CaseIterable, Codable, Sendable, Identifiable {
                 supportsNoSave: true,
                 supportsQrLogin: true,
                 supportsWebLogin: true,
-                supportsRenew: false,
+                supportsRenew: true,
                 supportsShareDirectUrl: false
             )
         case .uc:
@@ -88,7 +88,7 @@ public enum PanKind: String, CaseIterable, Codable, Sendable, Identifiable {
                 supportsNoSave: true,
                 supportsQrLogin: false,
                 supportsWebLogin: true,
-                supportsRenew: false,
+                supportsRenew: true,
                 supportsShareDirectUrl: false
             )
         case .aliyun:

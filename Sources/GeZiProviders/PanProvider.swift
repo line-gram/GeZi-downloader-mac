@@ -51,6 +51,7 @@ public struct PanProfileSpec: Sendable {
     public func downloadHeaders(cookie: String? = nil, extra: [String: String] = [:]) -> [String: String] {
         var h: [String: String] = [
             "User-Agent": downloadUserAgent,
+            "Accept": "*/*",
             "Referer": referer,
             "Origin": origin
         ]
@@ -188,28 +189,48 @@ public enum PanHttp {
         return joinCookies(dict)
     }
 
+    private static let cookieAttributes: Set<String> = [
+        "expires", "max-age", "path", "domain", "samesite", "secure", "httponly", "priority", "partitioned"
+    ]
+
     public static func extractSetCookies(from response: HTTPURLResponse) -> [String: String] {
         var out: [String: String] = [:]
+        var stringHeaders: [String: String] = [:]
+        var rawSetCookieValues: [String] = []
+
         for (rawKey, rawVal) in response.allHeaderFields {
-            guard let keyStr = rawKey as? String,
-                  keyStr.caseInsensitiveCompare("Set-Cookie") == .orderedSame,
-                  let valStr = rawVal as? String else { continue }
-            // Multiple Set-Cookie headers can be folded by comma, while Expires=Wdy, DD Mon ... also has commas.
+            guard let keyStr = rawKey as? String, let valStr = rawVal as? String else { continue }
+            stringHeaders[keyStr] = valStr
+            if keyStr.caseInsensitiveCompare("Set-Cookie") == .orderedSame {
+                rawSetCookieValues.append(valStr)
+            }
+        }
+
+        if let url = response.url ?? URL(string: "https://localhost/") {
+            for cookie in HTTPCookie.cookies(withResponseHeaderFields: stringHeaders, for: url) {
+                let name = cookie.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                let val = cookie.value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty && !val.isEmpty && !cookieAttributes.contains(name.lowercased()) {
+                    out[name] = val
+                }
+            }
+        }
+
+        // Fallback parser to capture any cookies missed by HTTPCookie.cookies
+        for valStr in rawSetCookieValues {
             let candidates = splitSetCookieHeader(valStr)
             for c in candidates {
-                guard let firstSemi = c.firstIndex(of: ";") else {
-                    if let eq = c.firstIndex(of: "=") {
-                        let name = String(c[..<eq]).trimmingCharacters(in: .whitespacesAndNewlines)
-                        let val = String(c[c.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !name.isEmpty { out[name] = val }
-                    }
-                    continue
+                let pair: String
+                if let firstSemi = c.firstIndex(of: ";") {
+                    pair = String(c[..<firstSemi])
+                } else {
+                    pair = c
                 }
-                let pair = String(c[..<firstSemi])
-                if let eq = pair.firstIndex(of: "=") {
-                    let name = String(pair[..<eq]).trimmingCharacters(in: .whitespacesAndNewlines)
-                    let val = String(pair[pair.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !name.isEmpty { out[name] = val }
+                guard let eq = pair.firstIndex(of: "=") else { continue }
+                let name = String(pair[..<eq]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let val = String(pair[pair.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty && !val.isEmpty && !cookieAttributes.contains(name.lowercased()) && out[name] == nil {
+                    out[name] = val
                 }
             }
         }
@@ -320,41 +341,74 @@ public enum PanJSON {
 // MARK: - LinkQuality
 
 public enum LinkQuality {
+    public static let shortLifetimeSeconds: TimeInterval = 600
+    private static let minExpiresUnix: TimeInterval = 946_684_800
+    private static let maxExpiresUnix: TimeInterval = 7_258_118_400
+    private static let expireKeys = ["expires=", "expire=", "x-oss-expires="]
+
     public static func score(_ urlString: String?) -> Int {
-        guard let urlString, !urlString.isEmpty else { return -1 }
+        guard let urlString, urlString.count > 20 else { return -1 }
         let lower = urlString.lowercased()
         var score = 0
+
         if lower.hasPrefix("https://") { score += 100 }
-        else if lower.hasPrefix("http://") { score += 20 }
-        if lower.contains("auth_key=") || lower.contains("sign=") || lower.contains("signature=") {
-            score += 30
+        if lower.contains("auth_key=") { score += 30 }
+        if lower.contains("expires=") { score += 15 }
+        if lower.contains("signature=") { score += 15 }
+        if lower.contains(".quark.cn") { score += 10 }
+        if lower.contains(".uc.cn") { score += 6 }
+        if lower.contains("cdn") { score += 5 }
+
+        if let rem = remainingSeconds(urlString) {
+            if rem <= 0 { score -= 300 }
+            else if rem < shortLifetimeSeconds { score -= 60 }
+            else if rem < 3600 { }
+            else if rem < 21600 { score += 15 }
+            else { score += 25 }
+        }
+
+        if lower.contains("error") || lower.contains("denied") || lower.contains("forbidden") {
+            score -= 200
+        }
+        if urlString.count < 60 {
+            score -= 20
         }
         return score
     }
 
-    public static func hasAdequateLifetime(_ urlString: String?, minRemainingSeconds: TimeInterval = 600) -> Bool {
-        guard let urlString, let url = URL(string: urlString),
-              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else {
-            return true
-        }
-        let now = Date().timeIntervalSince1970
-        for item in items {
-            let name = item.name.lowercased()
-            if name == "auth_key", let val = item.value {
-                // auth_key format: {timestamp}-{rand}-{uid}-{hash}
-                if let first = val.split(separator: "-").first, let ts = TimeInterval(first), ts > 1_600_000_000 {
-                    // Check if expired or < minRemainingSeconds (some CDNs put expire ts, some issue ts; if > now, treat as expire ts)
-                    if ts > now && (ts - now) < minRemainingSeconds {
-                        return false
-                    }
-                }
-            } else if name == "expires" || name == "x-oss-expires", let val = item.value, let ts = TimeInterval(val), ts > 1_600_000_000 {
-                if (ts - now) < minRemainingSeconds {
-                    return false
-                }
+    public static func expiresUnix(_ urlString: String?) -> TimeInterval? {
+        guard let urlString, !urlString.isEmpty else { return nil }
+        let lower = urlString.lowercased()
+
+        for key in expireKeys {
+            guard let range = lower.range(of: key) else { continue }
+            var idx = range.upperBound
+            while idx < lower.endIndex && lower[idx] != "&" && lower[idx] != "#" {
+                idx = lower.index(after: idx)
+            }
+            let raw = String(lower[range.upperBound..<idx])
+            if raw.count < 6 { continue }
+
+            if var v = Double(raw) {
+                if v > 100_000_000_000 { v /= 1000 }
+                if v >= minExpiresUnix && v <= maxExpiresUnix { return v }
+            }
+            if let hex = UInt64(raw, radix: 16) {
+                let v = TimeInterval(hex)
+                if v >= minExpiresUnix && v <= maxExpiresUnix { return v }
             }
         }
-        return true
+        return nil
+    }
+
+    public static func remainingSeconds(_ urlString: String?) -> TimeInterval? {
+        guard let exp = expiresUnix(urlString) else { return nil }
+        return exp - Date().timeIntervalSince1970
+    }
+
+    public static func hasAdequateLifetime(_ urlString: String?, minRemainingSeconds: TimeInterval = shortLifetimeSeconds) -> Bool {
+        guard let rem = remainingSeconds(urlString) else { return true }
+        return rem >= minRemainingSeconds
     }
 }
 
@@ -379,6 +433,13 @@ public protocol PanProvider: Sendable {
         saveFolderName: String
     ) async throws -> LinkResolveResult
     func cleanupSavedFiles(fids: [String], account: PanAccount) async
+    func forceRefreshSession(for account: PanAccount) async -> PanAccount?
+    func liveCredential(for account: PanAccount) async -> String?
+}
+
+public extension PanProvider {
+    func forceRefreshSession(for account: PanAccount) async -> PanAccount? { nil }
+    func liveCredential(for account: PanAccount) async -> String? { nil }
 }
 
 public final class PanProviderRegistry: Sendable {
@@ -401,6 +462,15 @@ public final class PanProviderRegistry: Sendable {
 
     public func provider(for kind: PanKind) -> any PanProvider {
         providers[kind]!
+    }
+
+    public func setCredentialUpdateHandler(_ handler: @escaping @Sendable (PanKind, String, String, String?) -> Void) {
+        if let q = providers[.quark] as? QuarkProvider {
+            q.setCredentialUpdateHandler(handler)
+        }
+        if let u = providers[.uc] as? UcProvider {
+            u.setCredentialUpdateHandler(handler)
+        }
     }
 
     public func verifyAllConcurrently(_ accounts: [PanAccount]) async -> [AccountVerifyResult] {

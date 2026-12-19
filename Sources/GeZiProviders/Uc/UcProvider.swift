@@ -5,15 +5,34 @@ public final class UcProvider: PanProvider, @unchecked Sendable {
     public let kind: PanKind = .uc
     public let capabilities = PanKind.uc.capabilities
 
-    private let core = QuarkProvider(
-        apiBase: "https://pc-api.uc.cn",
-        accountURL: "https://drive.uc.cn/account/info",
-        configURL: "https://pc-api.uc.cn/1/clouddrive/config?pr=UCBrowser&fr=pc",
-        pr: "UCBrowser",
-        shareDetailIsPost: true
-    )
+    private let core: QuarkProvider
 
-    public init() {}
+    public init(
+        apiBase: String = "https://pc-api.uc.cn",
+        accountURL: String = "https://drive.uc.cn/account/info",
+        configURL: String = "https://pc-api.uc.cn/1/clouddrive/config?pr=UCBrowser&fr=pc"
+    ) {
+        self.core = QuarkProvider(
+            kind: .uc,
+            apiBase: apiBase,
+            accountURL: accountURL,
+            configURL: configURL,
+            pr: "UCBrowser",
+            shareDetailIsPost: true
+        )
+    }
+
+    public func setCredentialUpdateHandler(_ handler: @escaping PanCredentialUpdateHandler) {
+        core.setCredentialUpdateHandler(handler)
+    }
+
+    public func liveCredential(for account: PanAccount) async -> String? {
+        await core.liveCredential(for: account)
+    }
+
+    public func forceRefreshSession(for account: PanAccount) async -> PanAccount? {
+        await core.forceRefreshSession(for: account)
+    }
 
     public func verifyAccount(_ account: PanAccount) async -> AccountVerifyResult {
         var acc = account
@@ -28,6 +47,11 @@ public final class UcProvider: PanProvider, @unchecked Sendable {
             return AccountVerifyResult(account: acc, isValid: false, errorMessage: acc.statusMessage)
         }
 
+        // Proactively refresh __puus if missing timestamp or older than 90 minutes
+        if let refreshedAcc = await shouldProactivelyRefresh(acc) {
+            acc = refreshedAcc
+        }
+
         // Network check is best-effort for nickname/avatar/space (per upstream v2.4.5 UcDriveClient.ValidateCookieAsync)
         let netResult = await coreVerifyWithUcKind(acc)
         if netResult.isValid {
@@ -35,6 +59,7 @@ public final class UcProvider: PanProvider, @unchecked Sendable {
         }
 
         // Even if account/info returned empty data, complete __pus + __puus is valid for UC
+        acc.credential = await core.liveCredential(for: acc) ?? acc.credential
         acc.status = .loggedIn
         if acc.nickname.isEmpty { acc.nickname = "UC网盘用户" }
         if acc.accountId.isEmpty { acc.accountId = "uc:" + String(pus.prefix(12)) }
@@ -43,10 +68,23 @@ public final class UcProvider: PanProvider, @unchecked Sendable {
         return AccountVerifyResult(account: acc, isValid: true)
     }
 
+    private func shouldProactivelyRefresh(_ account: PanAccount) async -> PanAccount? {
+        let needsRefresh: Bool
+        if let raw = account.extraMeta["puusRefreshedAt"],
+           let date = ISO8601DateFormatter().date(from: raw) {
+            needsRefresh = Date().timeIntervalSince(date) >= 90 * 60
+        } else {
+            needsRefresh = true
+        }
+        guard needsRefresh else { return nil }
+        return await core.forceRefreshSession(for: account)
+    }
+
     private func coreVerifyWithUcKind(_ account: PanAccount) async -> AccountVerifyResult {
         var acc = account
-        let cookie = acc.credential
-        guard let url = PanHttp.buildURL("https://drive.uc.cn/account/info", query: [("fr", "pc"), ("platform", "pc")]) else {
+        let key = core.sessionKey(for: acc)
+        var cookie = await core.seedCookieJar(sessionKey: key, rawCookie: acc.credential)
+        guard let url = PanHttp.buildURL(core.accountURL, query: [("fr", "pc"), ("platform", "pc")]) else {
             return AccountVerifyResult(account: acc, isValid: false)
         }
         var headers: [String: String] = [
@@ -56,41 +94,48 @@ public final class UcProvider: PanProvider, @unchecked Sendable {
             "Origin": "https://drive.uc.cn"
         ]
         PanClientProfile.for(.uc).apply(to: &headers)
-        if let (data, resp) = try? await PanHttp.send(method: "GET", url: url, headers: headers, timeout: 15),
-           (200..<300).contains(resp.statusCode),
-           let json = PanHttp.parseJSON(data),
-           let dataNode = PanJSON.dict(json, "data"),
-           !dataNode.isEmpty {
-            let nick = PanJSON.str(dataNode, "nickname") ?? "UC网盘用户"
-            let uid = PanJSON.str(dataNode, "id")
-                ?? PanJSON.str(dataNode, "account_id")
-                ?? PanJSON.str(dataNode, "uid")
-                ?? PanJSON.str(dataNode, "user_id")
-                ?? nick
-            let avatar = PanJSON.str(dataNode, "avatarUri") ?? PanJSON.str(dataNode, "avatar")
-            acc.accountId = uid
-            acc.nickname = nick
-            acc.avatarUrl = avatar
-            acc.status = .loggedIn
-            acc.statusMessage = nil
-            acc.lastVerifiedAt = Date()
-            if let cap = await fetchUcCapacity(cookie: cookie) {
-                acc.totalBytes = cap.total
-                acc.usedBytes = cap.used
+        if let (data, resp) = try? await PanHttp.send(method: "GET", url: url, headers: headers, timeout: 15) {
+            cookie = await core.absorbResponseCookies(sessionKey: key, accountId: acc.id, from: resp)
+            if !cookie.isEmpty { acc.credential = cookie }
+            if (200..<300).contains(resp.statusCode),
+               let json = PanHttp.parseJSON(data),
+               let dataNode = PanJSON.dict(json, "data"),
+               !dataNode.isEmpty {
+                let nick = PanJSON.str(dataNode, "nickname") ?? "UC网盘用户"
+                let uid = PanJSON.str(dataNode, "id")
+                    ?? PanJSON.str(dataNode, "account_id")
+                    ?? PanJSON.str(dataNode, "uid")
+                    ?? PanJSON.str(dataNode, "user_id")
+                    ?? nick
+                let avatar = PanJSON.str(dataNode, "avatarUri") ?? PanJSON.str(dataNode, "avatar")
+                acc.accountId = uid
+                acc.nickname = nick
+                acc.avatarUrl = avatar
+                acc.status = .loggedIn
+                acc.statusMessage = nil
+                acc.lastVerifiedAt = Date()
+                if let cap = await fetchUcCapacity(sessionKey: key, accountId: acc.id, cookie: acc.credential) {
+                    acc.totalBytes = cap.total
+                    acc.usedBytes = cap.used
+                    acc.credential = await core.liveCredential(for: acc) ?? acc.credential
+                }
+                return AccountVerifyResult(account: acc, isValid: true)
             }
-            return AccountVerifyResult(account: acc, isValid: true)
         }
         return AccountVerifyResult(account: acc, isValid: false)
     }
 
-    private func fetchUcCapacity(cookie: String) async -> (total: Int64, used: Int64)? {
-        guard let url = PanHttp.buildURL("https://pc-api.uc.cn/1/clouddrive/member", query: [("pr", "UCBrowser"), ("fr", "pc")]) else {
+    private func fetchUcCapacity(sessionKey: String, accountId: String, cookie: String) async -> (total: Int64, used: Int64)? {
+        guard let url = PanHttp.buildURL("\(core.apiBase)/1/clouddrive/member", query: [("pr", "UCBrowser"), ("fr", "pc")]) else {
             return nil
         }
         var headers: [String: String] = ["Cookie": cookie]
         PanClientProfile.for(.uc).apply(to: &headers)
-        guard let (data, resp) = try? await PanHttp.send(method: "GET", url: url, headers: headers, timeout: 15),
-              (200..<300).contains(resp.statusCode),
+        guard let (data, resp) = try? await PanHttp.send(method: "GET", url: url, headers: headers, timeout: 15) else {
+            return nil
+        }
+        _ = await core.absorbResponseCookies(sessionKey: sessionKey, accountId: accountId, from: resp)
+        guard (200..<300).contains(resp.statusCode),
               let json = PanHttp.parseJSON(data),
               let dataNode = PanJSON.dict(json, "data") else {
             return nil
@@ -133,19 +178,14 @@ public final class UcProvider: PanProvider, @unchecked Sendable {
         noSave: Bool,
         saveFolderName: String
     ) async throws -> LinkResolveResult {
-        var result = try await core.resolveDownloadLinks(
+        // core already uses kind == .uc and attaches the latest merged Cookie + UC download headers
+        return try await core.resolveDownloadLinks(
             files: files,
             shareSession: shareSession,
             account: account,
             noSave: noSave,
             saveFolderName: saveFolderName
         )
-        for i in result.links.indices {
-            result.links[i].panKind = .uc
-            let cookie = account?.credential ?? ""
-            result.links[i].headers = PanClientProfile.for(.uc).downloadHeaders(cookie: cookie)
-        }
-        return result
     }
 
     public func cleanupSavedFiles(fids: [String], account: PanAccount) async {

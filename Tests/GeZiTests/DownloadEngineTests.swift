@@ -37,6 +37,23 @@ final class DownloadEngineTests: XCTestCase {
         class RangeHandler(http.server.BaseHTTPRequestHandler):
             def log_message(self, format, *args): pass
             def do_GET(self):
+                if self.path == '/expired.bin':
+                    self.send_response(412)
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+                if self.path == '/stale.bin':
+                    self.send_response(403)
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+                if self.path == '/fresh.bin':
+                    cookie = self.headers.get('Cookie', '')
+                    if '__puus=refreshed' not in cookie:
+                        self.send_response(403)
+                        self.send_header('Content-Length', '0')
+                        self.end_headers()
+                        return
                 rng = self.headers.get('Range')
                 if rng:
                     m = re.match(r'bytes=(\\d+)-(\\d*)', rng)
@@ -243,5 +260,113 @@ final class DownloadEngineTests: XCTestCase {
         }
         let downloaded = try Data(contentsOf: URL(fileURLWithPath: finalPath))
         XCTAssertEqual(downloaded, sourcePayload)
+    }
+
+    func testPreflight412TriggersRefreshAndCompletes() async throws {
+        let outDir = tempDir.appendingPathComponent("out_412_refresh", isDirectory: true)
+        let engine = FusionDownloadEngine()
+        let initialLink = DownloadLink(
+            panKind: .quark,
+            fid: "f-412",
+            filename: "refresh.bin",
+            outputPath: "refresh.bin",
+            url: "http://127.0.0.1:\(serverPort)/expired.bin",
+            headers: ["Cookie": "__puus=stale", "Accept": "*/*"],
+            size: Int64(sourcePayload.count)
+        )
+        let job = DownloadJobRequest(
+            taskId: "t-412",
+            link: initialLink,
+            destinationDirectory: outDir.path,
+            accountFingerprint: "quark:id:test",
+            connections: 4,
+            followSystemProxy: false
+        )
+
+        final class StatusCapture: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: Int?
+            func set(_ v: Int?) { lock.lock(); value = v; lock.unlock() }
+            func get() -> Int? { lock.lock(); defer { lock.unlock() }; return value }
+        }
+        let captured = StatusCapture()
+        let port = serverPort
+        let expectedSize = Int64(sourcePayload.count)
+
+        let outcome = try await engine.download(
+            job: job,
+            onProgress: { _ in },
+            onRefreshLink: { status in
+                captured.set(status)
+                return DownloadLink(
+                    panKind: .quark,
+                    fid: "f-412",
+                    filename: "refresh.bin",
+                    outputPath: "refresh.bin",
+                    url: "http://127.0.0.1:\(port)/fresh.bin",
+                    headers: ["Cookie": "__puus=refreshed", "Accept": "*/*"],
+                    size: expectedSize
+                )
+            }
+        )
+
+        XCTAssertEqual(captured.get(), 412)
+        guard case .completed(let finalPath, let totalBytes) = outcome else {
+            XCTFail("Expected completed outcome after 412 refresh, got \(outcome)")
+            return
+        }
+        XCTAssertEqual(totalBytes, expectedSize)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: finalPath)), sourcePayload)
+    }
+
+    func testFreshJobLinkIsNotOverwrittenByExistingResume() async throws {
+        let outDir = tempDir.appendingPathComponent("out_no_stale_override", isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+        let dest = outDir.appendingPathComponent("fresh.bin")
+        let part = URL(fileURLWithPath: dest.path + ".gezi.part")
+        let staleSnap = ResumeSnapshot(
+            taskId: "t-stale",
+            panKind: .quark,
+            fid: "f-stale",
+            filename: "fresh.bin",
+            destinationPath: dest.path,
+            partFilePath: part.path,
+            url: "http://127.0.0.1:\(serverPort)/stale.bin",
+            headers: ["Cookie": "__puus=stale"],
+            totalBytes: Int64(sourcePayload.count),
+            etag: nil,
+            accountFingerprint: "quark:id:test",
+            sourceShareUrl: "https://pan.quark.cn/s/abc",
+            noSave: false,
+            chunks: [],
+            updatedAt: Date()
+        )
+
+        let engine = FusionDownloadEngine()
+        let freshLink = DownloadLink(
+            panKind: .quark,
+            fid: "f-stale",
+            filename: "fresh.bin",
+            outputPath: "fresh.bin",
+            url: "http://127.0.0.1:\(serverPort)/fixture.bin",
+            headers: ["Cookie": "__puus=fresh"],
+            size: Int64(sourcePayload.count)
+        )
+        let job = DownloadJobRequest(
+            taskId: "t-stale",
+            link: freshLink,
+            destinationDirectory: outDir.path,
+            accountFingerprint: "quark:id:test",
+            connections: 4,
+            followSystemProxy: false,
+            existingResume: staleSnap
+        )
+
+        let outcome = try await engine.download(job: job, onProgress: { _ in })
+        guard case .completed(let finalPath, _) = outcome else {
+            XCTFail("Expected completed outcome using fresh job link, got \(outcome)")
+            return
+        }
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: finalPath)), sourcePayload)
     }
 }
