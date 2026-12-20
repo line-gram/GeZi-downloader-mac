@@ -14,6 +14,7 @@ public final class WebLoginWindowController: NSObject, NSWindowDelegate {
     private var currentPan: PanKind = .quark
     private var onComplete: ((String, [String: String]) -> Void)?
     private var completed = false
+    public private(set) var isXunleiLoginWindowOpen = false
 
     private static let desktopChromeUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -22,12 +23,13 @@ public final class WebLoginWindowController: NSObject, NSWindowDelegate {
         self.currentPan = panKind
         self.onComplete = onComplete
         self.completed = false
+        self.isXunleiLoginWindowOpen = (panKind == .xunlei)
 
         let cfg = WKWebViewConfiguration()
-        cfg.websiteDataStore = .nonPersistent()
+        cfg.websiteDataStore = (panKind == .xunlei) ? XunleiWebStore.makeDataStore() : .nonPersistent()
 
         let wv = WKWebView(frame: NSRect(x: 0, y: 44, width: 960, height: 640), configuration: cfg)
-        wv.customUserAgent = Self.desktopChromeUA
+        wv.customUserAgent = (panKind == .xunlei) ? XunleiConstants.desktopUa : Self.desktopChromeUA
         wv.autoresizingMask = [.width, .height]
 
         let footer = NSView(frame: NSRect(x: 0, y: 0, width: 960, height: 44))
@@ -152,23 +154,111 @@ public final class WebLoginWindowController: NSObject, NSWindowDelegate {
             let js = """
             (function(){
                 try {
-                    var credRaw = localStorage.getItem('credentials_Xqp0kJBXWhwaTpB6');
-                    if (!credRaw) {
-                        for (var i=0; i<localStorage.length; i++){
-                            var k = localStorage.key(i);
-                            if (k && k.indexOf('credentials_') === 0) { credRaw = localStorage.getItem(k); break; }
+                    var CID = 'Xqp0kJBXWhwaTpB6';
+                    function raw(k){ try { var v = localStorage.getItem(k); return v === null ? '' : v; } catch(e){ return ''; } }
+                    function allKeys(){ var ks = []; try { for (var i=0; i<localStorage.length; i++) ks.push(localStorage.key(i)); } catch(e){} return ks; }
+                    function parseObj(s){
+                        if (!s || typeof s !== 'string') return null;
+                        try { var o = JSON.parse(s); return (o && typeof o === 'object') ? o : null; } catch(e){ return null; }
+                    }
+                    function deep(o, depth){
+                        if (!o || typeof o !== 'object' || depth > 3) return null;
+                        if (o.access_token || o.accessToken || o.token) return o;
+                        var keys = Object.keys(o);
+                        for (var i=0; i<keys.length; i++) {
+                            var v = o[keys[i]];
+                            if (typeof v === 'string' && v.charAt(0) === '{') {
+                                var p = deep(parseObj(v), depth + 1);
+                                if (p) return p;
+                            } else if (v && typeof v === 'object') {
+                                var p2 = deep(v, depth + 1);
+                                if (p2) return p2;
+                            }
+                        }
+                        return null;
+                    }
+                    function str(o, names){
+                        if (!o) return '';
+                        for (var i=0; i<names.length; i++){
+                            var v = o[names[i]];
+                            if (typeof v === 'string' && v.trim()) return v.trim();
+                        }
+                        return '';
+                    }
+                    function good(t){
+                        if (!t || typeof t !== 'string') return '';
+                        t = t.trim();
+                        if (t.length < 16 || t === 'null' || t === 'undefined') return '';
+                        return t;
+                    }
+                    function decodeAud(jwt){
+                        try {
+                            var parts = String(jwt || '').split('.');
+                            if (parts.length < 2) return '';
+                            var b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+                            while (b64.length % 4) b64 += '=';
+                            var payload = JSON.parse(atob(b64));
+                            if (typeof payload.aud === 'string') return payload.aud;
+                            if (Array.isArray(payload.aud) && payload.aud.length > 0) return String(payload.aud[0] || '');
+                        } catch(e){}
+                        return '';
+                    }
+
+                    var sub = raw('current_sub') || '';
+                    var cands = [];
+                    if (sub) cands.push('credentials_' + CID + '@' + sub);
+                    cands.push('credentials_' + CID);
+                    var o = null;
+                    for (var i=0; i<cands.length; i++) {
+                        var p = deep(parseObj(raw(cands[i])), 0);
+                        if (p && good(str(p, ['access_token', 'accessToken', 'token']))) { o = p; break; }
+                    }
+                    if (!o) {
+                        var ks = allKeys();
+                        for (var j=0; j<ks.length; j++) {
+                            var lk = String(ks[j] || '').toLowerCase();
+                            if (lk.indexOf('credential') < 0 && lk.indexOf('xunlei') < 0) continue;
+                            var p2 = deep(parseObj(raw(ks[j])), 0);
+                            if (p2 && good(str(p2, ['access_token', 'accessToken', 'token']))) { o = p2; break; }
                         }
                     }
-                    if (!credRaw) return '';
-                    var o = JSON.parse(credRaw);
-                    var at = o.access_token || o.accessToken || '';
-                    var rt = o.refresh_token || o.refreshToken || '';
+                    if (!o) return '';
+                    var at = good(str(o, ['access_token', 'accessToken', 'token']));
                     if (!at) return '';
-                    var dev = localStorage.getItem('deviceid') || '';
-                    if (dev.indexOf('.') !== -1) dev = dev.split('.').pop();
-                    var capRaw = localStorage.getItem('captcha_Xqp0kJBXWhwaTpB6') || '';
+                    var rt = good(str(o, ['refresh_token', 'refreshToken']));
+
+                    var aud = decodeAud(at);
                     var cap = '';
-                    try { var co = JSON.parse(capRaw); cap = co.token || co.captcha_token || ''; } catch(e){ cap = capRaw; }
+                    try {
+                        var ckeys = [];
+                        if (aud) ckeys.push('captcha_' + aud);
+                        ckeys.push('captcha_' + CID);
+                        var allks = allKeys();
+                        for (var q=0; q<allks.length; q++) {
+                            var qk = String(allks[q] || '');
+                            if (qk.indexOf('captcha_') === 0 && ckeys.indexOf(qk) === -1) ckeys.push(qk);
+                        }
+                        for (var r=0; r<ckeys.length && !cap; r++) {
+                            var c = parseObj(raw(ckeys[r]));
+                            if (c && c.token) {
+                                var exp = c.expires_at ? Date.parse(c.expires_at) : 0;
+                                if (!exp || exp > Date.now()) cap = good(String(c.token));
+                            }
+                        }
+                    } catch(e){}
+
+                    // Keep localStorage 'deviceid' verbatim (do NOT strip wdi10. prefix!)
+                    var dev = '';
+                    try { dev = good(raw('deviceid')); } catch(e){}
+                    if (!dev) {
+                        try {
+                            var cs = String(document.cookie || '').split(';');
+                            for (var m=0; m<cs.length; m++) {
+                                var d = cs[m].replace(/^\\s+/, '');
+                                if (d.indexOf('deviceid=') === 0) { dev = good(d.substring(9)); break; }
+                            }
+                        } catch(e){}
+                    }
                     return JSON.stringify({access_token: at, refresh_token: rt, device_id: dev, captcha_token: cap});
                 } catch(e){ return ''; }
             })();
@@ -213,6 +303,7 @@ public final class WebLoginWindowController: NSObject, NSWindowDelegate {
         }
         statusLabel = nil
         onComplete = nil
+        isXunleiLoginWindowOpen = false
 
         guard let win = window else { return }
         window = nil
@@ -236,6 +327,7 @@ public final class WebLoginWindowController: NSObject, NSWindowDelegate {
         }
         statusLabel = nil
         onComplete = nil
+        isXunleiLoginWindowOpen = false
         if let win = window {
             window = nil
             win.delegate = nil

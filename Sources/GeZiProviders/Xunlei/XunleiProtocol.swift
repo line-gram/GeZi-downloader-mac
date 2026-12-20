@@ -69,6 +69,40 @@ public enum XunleiProtocol {
         UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     }
 
+    /// Strict check for 32-character lowercase hex identifier required by Xunlei App captcha/init.
+    public static func isAppDeviceId(_ value: String) -> Bool {
+        guard value.count == 32 else { return false }
+        return value.unicodeScalars.allSatisfy { s in
+            (s.value >= 48 && s.value <= 57) || (s.value >= 97 && s.value <= 102)
+        }
+    }
+
+    /// Normalizes Cookie `deviceid` (e.g. `div101.<64hex>` -> first 32 chars after `.`).
+    public static func normalizeCookieDeviceId(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        var d = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !d.isEmpty else { return nil }
+        if let dot = d.firstIndex(of: "."), dot > d.startIndex, d.count > 32 {
+            d = String(d[d.index(after: dot)...])
+        }
+        if d.count > 32 {
+            d = String(d.prefix(32))
+        }
+        return d.isEmpty ? nil : d
+    }
+
+    /// Guarantees a valid 32-hex lowercase device_id for App-side `captcha/init`.
+    public static func normalizeAppDeviceId(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isAppDeviceId(trimmed) {
+            return trimmed
+        }
+        if let normalized = normalizeCookieDeviceId(trimmed)?.lowercased(), isAppDeviceId(normalized) {
+            return normalized
+        }
+        return md5HexString(trimmed.isEmpty ? newDeviceId() : trimmed)
+    }
+
     public static func extractJwtClaims(token: String) -> [String: Any]? {
         let parts = token.split(separator: ".")
         guard parts.count >= 2 else { return nil }

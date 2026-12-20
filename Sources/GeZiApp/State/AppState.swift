@@ -297,6 +297,9 @@ public final class AppState: ObservableObject {
                 self?.applyLiveCredentialUpdate(panKind: kind, accountKey: accountKey, cookie: freshCookie, refreshedAt: refreshedAt)
             }
         }
+        registry.setXunleiCaptchaRefresher { req in
+            await XunleiCaptchaFetcher.shared.fetch(request: req)
+        }
 
         startBackgroundTimers()
 
@@ -516,6 +519,13 @@ public final class AppState: ObservableObject {
         if let refreshedAt, !refreshedAt.isEmpty, accounts[idx].extraMeta["puusRefreshedAt"] != refreshedAt {
             accounts[idx].extraMeta["puusRefreshedAt"] = refreshedAt
             changed = true
+        }
+        if panKind == .xunlei {
+            let parsed = XunleiProvider.parseCredential(cookie)
+            if !parsed.deviceId.isEmpty, accounts[idx].extraMeta["deviceId"] != parsed.deviceId {
+                accounts[idx].extraMeta["deviceId"] = parsed.deviceId
+                changed = true
+            }
         }
         if changed {
             persistAccounts()

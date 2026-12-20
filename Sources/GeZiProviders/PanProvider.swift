@@ -412,6 +412,36 @@ public enum LinkQuality {
     }
 }
 
+// MARK: - Xunlei Web Captcha Bridge Types
+
+public struct XunleiCaptchaFetchRequest: Sendable {
+    public let clientId: String
+    public let accessToken: String
+    public let refreshToken: String
+    public let userId: String
+
+    public init(clientId: String, accessToken: String, refreshToken: String = "", userId: String = "") {
+        self.clientId = clientId
+        self.accessToken = accessToken
+        self.refreshToken = refreshToken
+        self.userId = userId
+    }
+}
+
+public struct XunleiWebCaptchaResult: Sendable, Equatable {
+    public let captchaToken: String
+    public let primaryDeviceId: String?
+    public let altDeviceId: String?
+
+    public init(captchaToken: String, primaryDeviceId: String? = nil, altDeviceId: String? = nil) {
+        self.captchaToken = captchaToken
+        self.primaryDeviceId = primaryDeviceId
+        self.altDeviceId = altDeviceId
+    }
+}
+
+public typealias XunleiCaptchaRefresher = @Sendable (XunleiCaptchaFetchRequest) async -> XunleiWebCaptchaResult?
+
 // MARK: - PanProvider Protocol & Registry
 
 public protocol PanProvider: Sendable {
@@ -470,6 +500,15 @@ public final class PanProviderRegistry: Sendable {
         }
         if let u = providers[.uc] as? UcProvider {
             u.setCredentialUpdateHandler(handler)
+        }
+        if let x = providers[.xunlei] as? XunleiProvider {
+            x.setCredentialUpdateHandler(handler)
+        }
+    }
+
+    public func setXunleiCaptchaRefresher(_ refresher: @escaping XunleiCaptchaRefresher) {
+        if let x = providers[.xunlei] as? XunleiProvider {
+            x.setCaptchaRefresher(refresher)
         }
     }
 

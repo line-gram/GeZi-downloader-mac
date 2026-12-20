@@ -5,26 +5,185 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
     public let kind: PanKind = .xunlei
     public let capabilities = PanKind.xunlei.capabilities
 
-    private actor State {
-        var captchaToken: String = ""
-        var sharePassCodeTokens: [String: String] = [:]
+    private let apiBase: String
+    private let authBase: String
 
-        func setCaptcha(_ token: String) {
-            self.captchaToken = token
+    private let handlerLock = NSLock()
+    private var credentialUpdateHandler: PanCredentialUpdateHandler?
+    private var captchaRefresher: XunleiCaptchaRefresher?
+
+    private struct AccountSession: Sendable {
+        var accessToken: String = ""
+        var refreshToken: String = ""
+        var deviceId: String = ""
+        var captchaToken: String = ""
+        var lastSeededRaw: String = ""
+    }
+
+    private actor State {
+        var sessions: [String: AccountSession] = [:]
+        var sharePassCodeTokens: [String: String] = [:]
+        var inFlightCaptcha: [String: Task<XunleiWebCaptchaResult?, Never>] = [:]
+        var inFlightRefresh: [String: Task<(accessToken: String, refreshToken: String)?, Error>] = [:]
+
+        func seedAndRead(key: String, rawCredential: String, extraDeviceId: String?) -> AccountSession {
+            let trimmed = rawCredential.trimmingCharacters(in: .whitespacesAndNewlines)
+            var current = sessions[key] ?? AccountSession()
+
+            if !trimmed.isEmpty && current.lastSeededRaw != trimmed {
+                let parsed = XunleiProvider.parseCredential(trimmed)
+                let tokenChanged = !parsed.accessToken.isEmpty && parsed.accessToken != current.accessToken
+                if !parsed.accessToken.isEmpty { current.accessToken = parsed.accessToken }
+                if !parsed.refreshToken.isEmpty { current.refreshToken = parsed.refreshToken }
+                if !parsed.deviceId.isEmpty {
+                    current.deviceId = parsed.deviceId
+                } else if current.deviceId.isEmpty, let ext = extraDeviceId, !ext.isEmpty {
+                    current.deviceId = ext
+                }
+                if !parsed.captchaToken.isEmpty {
+                    current.captchaToken = parsed.captchaToken
+                } else if tokenChanged {
+                    current.captchaToken = ""
+                }
+                current.lastSeededRaw = trimmed
+            } else if current.deviceId.isEmpty, let ext = extraDeviceId, !ext.isEmpty {
+                current.deviceId = ext
+            }
+
+            if current.deviceId.isEmpty {
+                current.deviceId = XunleiProtocol.newDeviceId()
+            }
+            sessions[key] = current
+            return current
+        }
+
+        func session(for key: String) -> AccountSession {
+            sessions[key] ?? AccountSession()
+        }
+
+        func updateCaptcha(key: String, token: String, deviceId: String? = nil) -> AccountSession {
+            var s = sessions[key] ?? AccountSession()
+            if !token.isEmpty { s.captchaToken = token }
+            if let deviceId, !deviceId.isEmpty { s.deviceId = deviceId }
+            sessions[key] = s
+            return s
+        }
+
+        func updateDeviceId(key: String, deviceId: String) -> AccountSession {
+            var s = sessions[key] ?? AccountSession()
+            if !deviceId.isEmpty { s.deviceId = deviceId }
+            sessions[key] = s
+            return s
+        }
+
+        func updateTokens(key: String, accessToken: String, refreshToken: String) -> AccountSession {
+            var s = sessions[key] ?? AccountSession()
+            s.accessToken = accessToken
+            s.refreshToken = refreshToken
+            sessions[key] = s
+            return s
         }
 
         func setPassCodeToken(_ token: String, for shareId: String) {
-            self.sharePassCodeTokens[shareId] = token
+            sharePassCodeTokens[shareId] = token
         }
 
         func passCodeToken(for shareId: String) -> String {
-            self.sharePassCodeTokens[shareId] ?? ""
+            sharePassCodeTokens[shareId] ?? ""
+        }
+
+        func coalescedCaptcha(
+            key: String,
+            operation: @escaping @Sendable () async -> XunleiWebCaptchaResult?
+        ) async -> XunleiWebCaptchaResult? {
+            if let existing = inFlightCaptcha[key] {
+                return await existing.value
+            }
+            let task = Task<XunleiWebCaptchaResult?, Never> {
+                await operation()
+            }
+            inFlightCaptcha[key] = task
+            let res = await task.value
+            inFlightCaptcha[key] = nil
+            return res
+        }
+
+        func coalescedRefresh(
+            key: String,
+            operation: @escaping @Sendable () async throws -> (accessToken: String, refreshToken: String)
+        ) async throws -> (accessToken: String, refreshToken: String) {
+            if let existing = inFlightRefresh[key] {
+                if let val = try await existing.value {
+                    return val
+                }
+                throw PanApiError("刷新迅雷令牌失败", httpStatus: 401)
+            }
+            let task = Task<(accessToken: String, refreshToken: String)?, Error> {
+                try await operation()
+            }
+            inFlightRefresh[key] = task
+            defer { inFlightRefresh[key] = nil }
+            guard let val = try await task.value else {
+                throw PanApiError("刷新迅雷令牌失败", httpStatus: 401)
+            }
+            return val
         }
     }
 
     private let state = State()
 
-    public init() {}
+    public init(
+        apiBase: String = XunleiConstants.apiBase,
+        authBase: String = XunleiConstants.authBase
+    ) {
+        self.apiBase = apiBase.hasSuffix("/") ? String(apiBase.dropLast()) : apiBase
+        self.authBase = authBase.hasSuffix("/") ? String(authBase.dropLast()) : authBase
+    }
+
+    public func setCredentialUpdateHandler(_ handler: @escaping PanCredentialUpdateHandler) {
+        handlerLock.lock()
+        credentialUpdateHandler = handler
+        handlerLock.unlock()
+    }
+
+    public func setCaptchaRefresher(_ refresher: @escaping XunleiCaptchaRefresher) {
+        handlerLock.lock()
+        captchaRefresher = refresher
+        handlerLock.unlock()
+    }
+
+    private func currentCaptchaRefresher() -> XunleiCaptchaRefresher? {
+        handlerLock.lock()
+        defer { handlerLock.unlock() }
+        return captchaRefresher
+    }
+
+    private func notifySessionUpdated(accountId: String, session: AccountSession) {
+        guard !accountId.isEmpty, !session.accessToken.isEmpty else { return }
+        let encoded = Self.encodeCredential(
+            accessToken: session.accessToken,
+            refreshToken: session.refreshToken,
+            deviceId: session.deviceId,
+            captchaToken: session.captchaToken
+        )
+        handlerLock.lock()
+        let handler = credentialUpdateHandler
+        handlerLock.unlock()
+        handler?(.xunlei, accountId, encoded, nil)
+    }
+
+    public func liveCredential(for account: PanAccount) async -> String? {
+        let key = sessionKey(for: account)
+        guard key != "guest" else { return nil }
+        let s = await state.session(for: key)
+        guard !s.accessToken.isEmpty else { return nil }
+        return Self.encodeCredential(
+            accessToken: s.accessToken,
+            refreshToken: s.refreshToken,
+            deviceId: s.deviceId,
+            captchaToken: s.captchaToken
+        )
+    }
 
     // MARK: - Credential Helpers
 
@@ -59,76 +218,103 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
         return str
     }
 
+    private func sessionKey(for account: PanAccount?) -> String {
+        guard let account else { return "guest" }
+        let id = account.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !id.isEmpty { return id }
+        let parsed = Self.parseCredential(account.credential)
+        let uid = resolveUserId(accessToken: parsed.accessToken)
+        if !uid.isEmpty { return "sub:\(uid)" }
+        return "default"
+    }
+
     private func resolveClientId(accessToken: String) -> String {
-        if let claims = XunleiProtocol.extractJwtClaims(token: accessToken),
-           let aud = PanJSON.str(claims, "aud"), !aud.isEmpty {
-            return aud
+        if let claims = XunleiProtocol.extractJwtClaims(token: accessToken) {
+            if let aud = PanJSON.str(claims, "aud"), !aud.isEmpty {
+                return aud
+            }
+            if let arr = PanJSON.anyArray(claims, "aud"),
+               let first = arr.first(where: { ($0 as? String)?.isEmpty == false }) as? String {
+                return first
+            }
         }
         return XunleiConstants.webClientId
     }
 
     private func resolveUserId(accessToken: String) -> String {
-        if let claims = XunleiProtocol.extractJwtClaims(token: accessToken),
-           let sub = PanJSON.str(claims, "sub"), !sub.isEmpty {
-            return sub
+        if let claims = XunleiProtocol.extractJwtClaims(token: accessToken) {
+            if let sub = PanJSON.str(claims, "sub"), !sub.isEmpty {
+                return sub
+            }
+            if let uid = PanJSON.str(claims, "user_id"), !uid.isEmpty {
+                return uid
+            }
         }
         return ""
     }
 
-    private func resolveDeviceId(_ account: PanAccount?) -> String {
-        if let account {
-            let parsed = Self.parseCredential(account.credential)
-            if !parsed.deviceId.isEmpty { return parsed.deviceId }
-            if let d = account.extraMeta["deviceId"], !d.isEmpty { return d }
+    private func resolveSession(for account: PanAccount?) async -> (key: String, accountId: String, session: AccountSession) {
+        let key = sessionKey(for: account)
+        let raw = account?.credential ?? ""
+        let extraDev = account?.extraMeta["deviceId"]
+        let session = await state.seedAndRead(key: key, rawCredential: raw, extraDeviceId: extraDev)
+        return (key, account?.id ?? "", session)
+    }
+
+    private func syncDeviceId(in query: inout [(String, String)], deviceId: String) {
+        guard !deviceId.isEmpty else { return }
+        for idx in query.indices where query[idx].0.caseInsensitiveCompare("device_id") == .orderedSame {
+            query[idx].1 = deviceId
         }
-        return XunleiProtocol.newDeviceId()
     }
 
     // MARK: - Account Verification & Renew
 
     public func verifyAccount(_ account: PanAccount) async -> AccountVerifyResult {
         var acc = account
-        var parsed = Self.parseCredential(acc.credential)
-        var devId = !parsed.deviceId.isEmpty ? parsed.deviceId : (acc.extraMeta["deviceId"] ?? "")
-        if devId.isEmpty {
-            devId = XunleiProtocol.newDeviceId()
-            acc.extraMeta["deviceId"] = devId
-        }
-        if !parsed.captchaToken.isEmpty {
-            await state.setCaptcha(parsed.captchaToken)
-        }
+        let key = sessionKey(for: acc)
+        var session = await state.seedAndRead(key: key, rawCredential: acc.credential, extraDeviceId: acc.extraMeta["deviceId"])
+        acc.extraMeta["deviceId"] = session.deviceId
 
-        if parsed.accessToken.isEmpty && !parsed.refreshToken.isEmpty {
-            if let renewed = try? await refreshTokens(refreshToken: parsed.refreshToken, deviceId: devId, clientIdHint: "") {
-                parsed.accessToken = renewed.accessToken
-                parsed.refreshToken = renewed.refreshToken
+        if session.accessToken.isEmpty && !session.refreshToken.isEmpty {
+            if let renewed = try? await refreshTokens(refreshToken: session.refreshToken, deviceId: session.deviceId, clientIdHint: "") {
+                session = await state.updateTokens(key: key, accessToken: renewed.accessToken, refreshToken: renewed.refreshToken)
                 acc.credential = Self.encodeCredential(
-                    accessToken: renewed.accessToken,
-                    refreshToken: renewed.refreshToken,
-                    deviceId: devId,
-                    captchaToken: parsed.captchaToken
+                    accessToken: session.accessToken,
+                    refreshToken: session.refreshToken,
+                    deviceId: session.deviceId,
+                    captchaToken: session.captchaToken
                 )
             }
         }
 
-        guard !parsed.accessToken.isEmpty else {
+        guard !session.accessToken.isEmpty else {
             acc.status = .expired
             acc.statusMessage = "缺少 pan_token"
             return AccountVerifyResult(account: acc, isValid: false, errorMessage: acc.statusMessage)
         }
 
-        let clientId = resolveClientId(accessToken: parsed.accessToken)
-        let uid = resolveUserId(accessToken: parsed.accessToken)
+        let clientId = resolveClientId(accessToken: session.accessToken)
+        let uid = resolveUserId(accessToken: session.accessToken)
         if !uid.isEmpty { acc.accountId = uid }
 
         do {
             let res = try await sendWithCaptcha(
-                url: "\(XunleiConstants.apiBase)/drive/v1/about",
-                query: [("device_id", devId), ("client_id", clientId)],
+                sessionKey: key,
+                accountId: acc.id,
+                url: "\(apiBase)/drive/v1/about",
+                query: [("device_id", session.deviceId), ("client_id", clientId)],
                 method: "GET",
-                body: nil,
-                accessToken: parsed.accessToken,
-                deviceId: devId
+                body: nil
+            )
+
+            let latest = await state.session(for: key)
+            acc.extraMeta["deviceId"] = latest.deviceId
+            acc.credential = Self.encodeCredential(
+                accessToken: latest.accessToken,
+                refreshToken: latest.refreshToken,
+                deviceId: latest.deviceId,
+                captchaToken: latest.captchaToken
             )
 
             let name = PanJSON.str(res, "name") ?? PanJSON.str(res, "nick_name") ?? PanJSON.str(res, "user_name") ?? "迅雷用户"
@@ -149,17 +335,18 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
             acc.lastVerifiedAt = Date()
             return AccountVerifyResult(account: acc, isValid: true)
         } catch let err as PanApiError {
-            // Fallback: try refreshing if 401 and refresh_token exists
-            if err.httpStatus == 401 && !parsed.refreshToken.isEmpty {
-                if let renewed = try? await refreshTokens(refreshToken: parsed.refreshToken, deviceId: devId, clientIdHint: clientId) {
-                    acc.credential = Self.encodeCredential(
-                        accessToken: renewed.accessToken,
-                        refreshToken: renewed.refreshToken,
-                        deviceId: devId,
-                        captchaToken: parsed.captchaToken
-                    )
-                    return await verifyAccount(acc)
-                }
+            let latest = await state.session(for: key)
+            acc.extraMeta["deviceId"] = latest.deviceId
+            if !latest.accessToken.isEmpty {
+                acc.credential = Self.encodeCredential(
+                    accessToken: latest.accessToken,
+                    refreshToken: latest.refreshToken,
+                    deviceId: latest.deviceId,
+                    captchaToken: latest.captchaToken
+                )
+            }
+
+            if err.httpStatus == 401 && !latest.refreshToken.isEmpty {
                 acc.status = .needsRenew
                 acc.statusMessage = "迅雷令牌已过期，请点击续期或重新登录"
                 return AccountVerifyResult(account: acc, isValid: false, errorMessage: acc.statusMessage)
@@ -169,6 +356,14 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
             let lower = err.message.lowercased()
             if lower.contains("captcha") || lower.contains("验证码") {
                 if (try? await listMyDrive(parentFid: "", account: acc)) != nil {
+                    let afterList = await state.session(for: key)
+                    acc.extraMeta["deviceId"] = afterList.deviceId
+                    acc.credential = Self.encodeCredential(
+                        accessToken: afterList.accessToken,
+                        refreshToken: afterList.refreshToken,
+                        deviceId: afterList.deviceId,
+                        captchaToken: afterList.captchaToken
+                    )
                     if acc.nickname.isEmpty { acc.nickname = "迅雷用户" }
                     acc.status = .loggedIn
                     acc.statusMessage = nil
@@ -189,18 +384,21 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
 
     public func renewAccount(_ account: PanAccount) async throws -> PanAccount {
         var acc = account
-        let parsed = Self.parseCredential(acc.credential)
-        let devId = resolveDeviceId(acc)
-        guard !parsed.refreshToken.isEmpty else {
+        let key = sessionKey(for: acc)
+        var session = await state.seedAndRead(key: key, rawCredential: acc.credential, extraDeviceId: acc.extraMeta["deviceId"])
+        guard !session.refreshToken.isEmpty else {
             throw PanApiError("缺少 refresh_token，请通过「内嵌登录」重新授权迅雷云盘。")
         }
-        let clientId = resolveClientId(accessToken: parsed.accessToken)
-        let renewed = try await refreshTokens(refreshToken: parsed.refreshToken, deviceId: devId, clientIdHint: clientId)
+        let clientId = resolveClientId(accessToken: session.accessToken)
+        let renewed = try await refreshTokens(refreshToken: session.refreshToken, deviceId: session.deviceId, clientIdHint: clientId)
+        session = await state.updateTokens(key: key, accessToken: renewed.accessToken, refreshToken: renewed.refreshToken)
+        notifySessionUpdated(accountId: acc.id, session: session)
+        acc.extraMeta["deviceId"] = session.deviceId
         acc.credential = Self.encodeCredential(
-            accessToken: renewed.accessToken,
-            refreshToken: renewed.refreshToken,
-            deviceId: devId,
-            captchaToken: parsed.captchaToken
+            accessToken: session.accessToken,
+            refreshToken: session.refreshToken,
+            deviceId: session.deviceId,
+            captchaToken: session.captchaToken
         )
         let res = await verifyAccount(acc)
         if !res.isValid {
@@ -211,16 +409,17 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
 
     private func refreshTokens(refreshToken: String, deviceId: String, clientIdHint: String) async throws -> (accessToken: String, refreshToken: String) {
         let isApp = clientIdHint == XunleiConstants.appClientId
-        guard let url = URL(string: "\(XunleiConstants.authBase)/v1/auth/token") else {
+        guard let url = URL(string: "\(authBase)/v1/auth/token") else {
             throw PanApiError("无效的迅雷认证 URL")
         }
 
         if isApp {
+            let appDeviceId = XunleiProtocol.normalizeAppDeviceId(deviceId)
             let headers: [String: String] = [
                 "User-Agent": XunleiConstants.appUa,
                 "Accept": "application/json;charset=UTF-8",
                 "X-Client-Id": XunleiConstants.appClientId,
-                "X-Device-Id": deviceId,
+                "X-Device-Id": appDeviceId,
                 "X-Client-Version": XunleiConstants.appVersion
             ]
             let (data, resp) = try await PanHttp.send(
@@ -242,7 +441,7 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
             let rt = PanJSON.str(json, "refresh_token") ?? PanJSON.str(json, "refreshToken") ?? refreshToken
             return (at, rt)
         } else {
-            // Web refresh: NO client_secret, Desktop UA, NO Sec-Ch-Ua mismatch (must match DesktopUa Chrome/131)
+            // Web refresh: NO client_secret, Desktop UA, matching Sec-Ch-Ua headers
             let headers: [String: String] = [
                 "User-Agent": XunleiConstants.desktopUa,
                 "Accept": "application/json, text/plain, */*",
@@ -277,25 +476,23 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
     // MARK: - Share Parsing & Listing
 
     public func parseShare(_ ref: PanShareRef, account: PanAccount?) async throws -> ShareSessionInfo {
-        let devId = resolveDeviceId(account)
-        let parsed = account.map { Self.parseCredential($0.credential) }
-        let at = parsed?.accessToken ?? ""
-        let clientId = at.isEmpty ? XunleiConstants.webClientId : resolveClientId(accessToken: at)
+        let ctx = await resolveSession(for: account)
+        let clientId = ctx.session.accessToken.isEmpty ? XunleiConstants.webClientId : resolveClientId(accessToken: ctx.session.accessToken)
 
         let res = try await sendWithCaptcha(
-            url: "\(XunleiConstants.apiBase)/drive/v1/share",
+            sessionKey: ctx.key,
+            accountId: ctx.accountId,
+            url: "\(apiBase)/drive/v1/share",
             query: [
                 ("share_id", ref.shareId),
                 ("pass_code", ref.passcode),
                 ("limit", "1"),
                 ("page_token", ""),
-                ("device_id", devId),
+                ("device_id", ctx.session.deviceId),
                 ("client_id", clientId)
             ],
             method: "GET",
-            body: nil,
-            accessToken: at,
-            deviceId: devId
+            body: nil
         )
 
         let status = PanJSON.str(res, "share_status") ?? ""
@@ -322,10 +519,8 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
     }
 
     public func listShareFiles(session: ShareSessionInfo, parentFid: String, account: PanAccount?) async throws -> [PanFileEntry] {
-        let devId = resolveDeviceId(account)
-        let parsed = account.map { Self.parseCredential($0.credential) }
-        let at = parsed?.accessToken ?? ""
-        let clientId = at.isEmpty ? XunleiConstants.webClientId : resolveClientId(accessToken: at)
+        let ctx = await resolveSession(for: account)
+        let clientId = ctx.session.accessToken.isEmpty ? XunleiConstants.webClientId : resolveClientId(accessToken: ctx.session.accessToken)
         let parent = (parentFid.isEmpty || parentFid == "0") ? "" : parentFid
         let isRoot = parent.isEmpty
 
@@ -334,32 +529,33 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
         var pageToken = ""
 
         for _ in 0..<100 {
+            let liveDev = (await state.session(for: ctx.key)).deviceId
             var query: [(String, String)] = [
                 ("share_id", session.shareId),
                 ("limit", "100"),
                 ("page_token", pageToken),
-                ("device_id", devId),
+                ("device_id", liveDev),
                 ("client_id", clientId)
             ]
             let url: String
             if isRoot {
                 query.append(("pass_code", session.passcode))
-                url = "\(XunleiConstants.apiBase)/drive/v1/share"
+                url = "\(apiBase)/drive/v1/share"
             } else {
                 let cachedPct = await state.passCodeToken(for: session.shareId)
                 let pct = session.stoken.isEmpty ? cachedPct : session.stoken
                 query.append(("parent_id", parent))
                 query.append(("pass_code_token", pct))
-                url = "\(XunleiConstants.apiBase)/drive/v1/share/detail"
+                url = "\(apiBase)/drive/v1/share/detail"
             }
 
             let res = try await sendWithCaptcha(
+                sessionKey: ctx.key,
+                accountId: ctx.accountId,
                 url: url,
                 query: query,
                 method: "GET",
-                body: nil,
-                accessToken: at,
-                deviceId: devId
+                body: nil
             )
 
             if isRoot {
@@ -393,12 +589,11 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
     // MARK: - My Drive
 
     public func listMyDrive(parentFid: String, account: PanAccount) async throws -> [PanFileEntry] {
-        let parsed = Self.parseCredential(account.credential)
-        guard !parsed.accessToken.isEmpty else {
+        let ctx = await resolveSession(for: account)
+        guard !ctx.session.accessToken.isEmpty else {
             throw PanApiError("迅雷云盘未登录：缺少 pan_token", httpStatus: 401)
         }
-        let devId = resolveDeviceId(account)
-        let clientId = resolveClientId(accessToken: parsed.accessToken)
+        let clientId = resolveClientId(accessToken: ctx.session.accessToken)
         let parent = (parentFid.isEmpty || parentFid == "0") ? "" : parentFid
 
         var merged: [PanFileEntry] = []
@@ -406,8 +601,9 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
         var offset = 0
 
         for _ in 0..<200 {
+            let liveDev = (await state.session(for: ctx.key)).deviceId
             var query: [(String, String)] = [
-                ("device_id", devId),
+                ("device_id", liveDev),
                 ("client_id", clientId),
                 ("parent_id", parent),
                 ("limit", "100"),
@@ -421,12 +617,12 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
             }
 
             let res = try await sendWithCaptcha(
-                url: "\(XunleiConstants.apiBase)/drive/v1/files",
+                sessionKey: ctx.key,
+                accountId: ctx.accountId,
+                url: "\(apiBase)/drive/v1/files",
                 query: query,
                 method: "GET",
-                body: nil,
-                accessToken: parsed.accessToken,
-                deviceId: devId
+                body: nil
             )
             let files = PanJSON.array(res, "files") ?? PanJSON.array(res, "list") ?? []
             for item in files {
@@ -442,34 +638,32 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
 
     public func deleteMyDriveFiles(fids: [String], account: PanAccount) async throws {
         guard !fids.isEmpty else { return }
-        let parsed = Self.parseCredential(account.credential)
-        guard !parsed.accessToken.isEmpty else {
+        let ctx = await resolveSession(for: account)
+        guard !ctx.session.accessToken.isEmpty else {
             throw PanApiError("迅雷云盘未登录", httpStatus: 401)
         }
-        let devId = resolveDeviceId(account)
         _ = try await sendWithCaptcha(
-            url: "\(XunleiConstants.apiBase)/drive/v1/files:batchDelete",
+            sessionKey: ctx.key,
+            accountId: ctx.accountId,
+            url: "\(apiBase)/drive/v1/files:batchDelete",
             query: [],
             method: "POST",
-            body: ["ids": fids, "space": ""],
-            accessToken: parsed.accessToken,
-            deviceId: devId
+            body: ["ids": fids, "space": ""]
         )
     }
 
     public func renameMyDriveFile(fid: String, newName: String, account: PanAccount) async throws {
-        let parsed = Self.parseCredential(account.credential)
-        guard !parsed.accessToken.isEmpty else {
+        let ctx = await resolveSession(for: account)
+        guard !ctx.session.accessToken.isEmpty else {
             throw PanApiError("迅雷云盘未登录", httpStatus: 401)
         }
-        let devId = resolveDeviceId(account)
         _ = try await sendWithCaptcha(
-            url: "\(XunleiConstants.apiBase)/drive/v1/files/\(fid)",
-            query: [("device_id", devId), ("client_id", resolveClientId(accessToken: parsed.accessToken))],
+            sessionKey: ctx.key,
+            accountId: ctx.accountId,
+            url: "\(apiBase)/drive/v1/files/\(fid)",
+            query: [("device_id", ctx.session.deviceId), ("client_id", resolveClientId(accessToken: ctx.session.accessToken))],
             method: "PATCH",
-            body: ["name": newName],
-            accessToken: parsed.accessToken,
-            deviceId: devId
+            body: ["name": newName]
         )
     }
 
@@ -530,16 +724,16 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
             guard let account else {
                 throw PanApiError("迅雷云盘转存下载需要先登录账号")
             }
-            let parsed = Self.parseCredential(account.credential)
-            guard !parsed.accessToken.isEmpty else {
+            let ctx = await resolveSession(for: account)
+            guard !ctx.session.accessToken.isEmpty else {
                 throw PanApiError("迅雷云盘未登录：缺少 pan_token")
             }
-            let devId = resolveDeviceId(account)
-            let clientId = resolveClientId(accessToken: parsed.accessToken)
+            let clientId = resolveClientId(accessToken: ctx.session.accessToken)
             let tempFolderId = try await ensureTempFolder(
                 name: saveFolderName.isEmpty ? XunleiConstants.tempFolderName : saveFolderName,
-                accessToken: parsed.accessToken,
-                deviceId: devId,
+                sessionKey: ctx.key,
+                accountId: ctx.accountId,
+                deviceId: ctx.session.deviceId,
                 clientId: clientId
             )
 
@@ -554,17 +748,24 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
                     passCodeToken: pct,
                     fileId: f.fid,
                     parentId: tempFolderId,
-                    accessToken: parsed.accessToken,
-                    deviceId: devId
+                    sessionKey: ctx.key,
+                    accountId: ctx.accountId
                 )
                 savedIds.append(restoredId)
-                let detail = try await fetchFileDetail(fid: restoredId, accessToken: parsed.accessToken, deviceId: devId, clientId: clientId)
+                let liveDev = (await state.session(for: ctx.key)).deviceId
+                let detail = try await fetchFileDetail(
+                    fid: restoredId,
+                    sessionKey: ctx.key,
+                    accountId: ctx.accountId,
+                    deviceId: liveDev,
+                    clientId: clientId
+                )
                 guard let url = extractDownloadURL(detail), !url.isEmpty else {
                     throw PanApiError("「\(f.name)」未能取得迅雷下载直链")
                 }
                 links.append(DownloadLink(
                     panKind: .xunlei,
-                    fid: f.fid,
+                    fid: restoredId,
                     filename: f.name,
                     outputPath: f.relativePath,
                     url: url,
@@ -580,15 +781,21 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
             guard let account else {
                 throw PanApiError("获取迅雷网盘直链请先登录账号")
             }
-            let parsed = Self.parseCredential(account.credential)
-            guard !parsed.accessToken.isEmpty else {
+            let ctx = await resolveSession(for: account)
+            guard !ctx.session.accessToken.isEmpty else {
                 throw PanApiError("迅雷云盘未登录：缺少 pan_token")
             }
-            let devId = resolveDeviceId(account)
-            let clientId = resolveClientId(accessToken: parsed.accessToken)
+            let clientId = resolveClientId(accessToken: ctx.session.accessToken)
             for f in flatFiles {
                 try Task.checkCancellation()
-                let detail = try await fetchFileDetail(fid: f.fid, accessToken: parsed.accessToken, deviceId: devId, clientId: clientId)
+                let liveDev = (await state.session(for: ctx.key)).deviceId
+                let detail = try await fetchFileDetail(
+                    fid: f.fid,
+                    sessionKey: ctx.key,
+                    accountId: ctx.accountId,
+                    deviceId: liveDev,
+                    clientId: clientId
+                )
                 guard let url = extractDownloadURL(detail), !url.isEmpty else {
                     throw PanApiError("「\(f.name)」未能取得迅雷下载直链")
                 }
@@ -634,14 +841,20 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
         return out
     }
 
-    private func ensureTempFolder(name: String, accessToken: String, deviceId: String, clientId: String) async throws -> String {
+    private func ensureTempFolder(
+        name: String,
+        sessionKey: String,
+        accountId: String,
+        deviceId: String,
+        clientId: String
+    ) async throws -> String {
         let listRes = try await sendWithCaptcha(
-            url: "\(XunleiConstants.apiBase)/drive/v1/files",
+            sessionKey: sessionKey,
+            accountId: accountId,
+            url: "\(apiBase)/drive/v1/files",
             query: [("parent_id", ""), ("limit", "100"), ("page_token", ""), ("device_id", deviceId), ("client_id", clientId), ("filters", XunleiConstants.notTrashedFilter)],
             method: "GET",
-            body: nil,
-            accessToken: accessToken,
-            deviceId: deviceId
+            body: nil
         )
         for item in PanJSON.array(listRes, "files") ?? [] {
             let n = PanJSON.str(item, "name") ?? ""
@@ -651,12 +864,12 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
             }
         }
         let mkRes = try await sendWithCaptcha(
-            url: "\(XunleiConstants.apiBase)/drive/v1/files",
+            sessionKey: sessionKey,
+            accountId: accountId,
+            url: "\(apiBase)/drive/v1/files",
             query: [],
             method: "POST",
-            body: ["name": name, "parent_id": "", "kind": "drive#folder"],
-            accessToken: accessToken,
-            deviceId: deviceId
+            body: ["name": name, "parent_id": "", "kind": "drive#folder"]
         )
         let node = PanJSON.dict(mkRes, "file") ?? mkRes
         guard let id = PanJSON.str(node, "id"), !id.isEmpty else {
@@ -671,11 +884,13 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
         passCodeToken: String,
         fileId: String,
         parentId: String,
-        accessToken: String,
-        deviceId: String
+        sessionKey: String,
+        accountId: String
     ) async throws -> String {
         let res = try await sendWithCaptcha(
-            url: "\(XunleiConstants.apiBase)/drive/v1/share/restore",
+            sessionKey: sessionKey,
+            accountId: accountId,
+            url: "\(apiBase)/drive/v1/share/restore",
             query: [],
             method: "POST",
             body: [
@@ -686,9 +901,7 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
                 "ancestor_ids": [],
                 "file_ids": [fileId],
                 "specify_parent_id": true
-            ],
-            accessToken: accessToken,
-            deviceId: deviceId
+            ]
         )
         if let params = PanJSON.dict(res, "params"),
            let trace = PanJSON.str(params, "trace_file_ids"),
@@ -708,9 +921,15 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
         throw PanApiError("迅雷转存后未返回文件 ID")
     }
 
-    private func fetchFileDetail(fid: String, accessToken: String, deviceId: String, clientId: String) async throws -> [String: Any] {
+    private func fetchFileDetail(
+        fid: String,
+        sessionKey: String,
+        accountId: String,
+        deviceId: String,
+        clientId: String
+    ) async throws -> [String: Any] {
         let escaped = fid.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fid
-        let url = "\(XunleiConstants.apiBase)/drive/v1/files/\(escaped)"
+        let url = "\(apiBase)/drive/v1/files/\(escaped)"
         let accelQuery: [(String, String)] = [
             ("device_id", deviceId),
             ("client_id", clientId),
@@ -719,39 +938,174 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
             ("thumbnail_size", "SIZE_LARGE"),
             ("with", "[\"hdr10\",\"subtitle_files\",\"task\",\"public_share_tag\"]")
         ]
-        if let res = try? await sendWithCaptcha(url: url, query: accelQuery, method: "GET", body: nil, accessToken: accessToken, deviceId: deviceId),
-           let u = extractDownloadURL(res), !u.isEmpty {
-            return res
-        }
-        return try await sendWithCaptcha(
+        // Do not swallow errors from accelQuery with try? (avoids double failed captcha flows)
+        let accelRes = try await sendWithCaptcha(
+            sessionKey: sessionKey,
+            accountId: accountId,
             url: url,
-            query: [("device_id", deviceId), ("client_id", clientId)],
+            query: accelQuery,
             method: "GET",
-            body: nil,
-            accessToken: accessToken,
-            deviceId: deviceId
+            body: nil
+        )
+        if let u = extractDownloadURL(accelRes), !u.isEmpty {
+            return accelRes
+        }
+        let liveDev = (await state.session(for: sessionKey)).deviceId
+        return try await sendWithCaptcha(
+            sessionKey: sessionKey,
+            accountId: accountId,
+            url: url,
+            query: [("device_id", liveDev), ("client_id", clientId)],
+            method: "GET",
+            body: nil
         )
     }
 
+    // MARK: - Captcha & Token Refresh Transport
+
     private func sendWithCaptcha(
+        sessionKey: String,
+        accountId: String,
         url: String,
         query: [(String, String)],
         method: String,
-        body: Any?,
-        accessToken: String,
-        deviceId: String
+        body: Any?
     ) async throws -> [String: Any] {
-        let (firstOK, firstPayload, _) = try await sendOnce(url: url, query: query, method: method, body: body, accessToken: accessToken, deviceId: deviceId)
-        if firstOK { return firstPayload }
+        var mutableQuery = query
+        var didRefreshToken = false
 
-        let path = URL(string: url)?.path ?? "/"
-        let action = "\(method):\(path)"
-        let freshCaptcha = try await initCaptcha(action: action, accessToken: accessToken, deviceId: deviceId)
-        await state.setCaptcha(freshCaptcha)
+        while true {
+            var session = await state.session(for: sessionKey)
+            syncDeviceId(in: &mutableQuery, deviceId: session.deviceId)
 
-        let (secondOK, secondPayload, secondErr) = try await sendOnce(url: url, query: query, method: method, body: body, accessToken: accessToken, deviceId: deviceId)
-        if secondOK { return secondPayload }
-        throw PanApiError("迅雷云盘要求验证码，刷新后仍失败：\(secondErr)")
+            let first: (ok: Bool, payload: [String: Any], errorText: String)
+            do {
+                first = try await sendOnce(
+                    url: url,
+                    query: mutableQuery,
+                    method: method,
+                    body: body,
+                    session: session
+                )
+            } catch let err as PanApiError where err.httpStatus == 401 && !didRefreshToken && !session.refreshToken.isEmpty {
+                didRefreshToken = true
+                let clientId = resolveClientId(accessToken: session.accessToken)
+                let dev = session.deviceId
+                let rt = session.refreshToken
+                let renewed = try await state.coalescedRefresh(key: sessionKey) { [self] in
+                    try await self.refreshTokens(refreshToken: rt, deviceId: dev, clientIdHint: clientId)
+                }
+                session = await state.updateTokens(key: sessionKey, accessToken: renewed.accessToken, refreshToken: renewed.refreshToken)
+                notifySessionUpdated(accountId: accountId, session: session)
+                continue
+            }
+
+            if first.ok {
+                return first.payload
+            }
+
+            // Captcha required / invalid: branch strictly by token client_id family (upstream XunleiClient.cs:1358-1422)
+            let clientId = resolveClientId(accessToken: session.accessToken)
+            let isAppToken = (clientId == XunleiConstants.appClientId)
+            let path = URL(string: url)?.path ?? "/"
+            let action = "\(method):\(path)"
+
+            var freshCaptcha: String?
+            var altDeviceId: String?
+            var lastAppCaptchaError: String?
+
+            if isAppToken {
+                do {
+                    freshCaptcha = try await initCaptcha(
+                        action: action,
+                        accessToken: session.accessToken,
+                        deviceId: session.deviceId,
+                        currentCaptcha: session.captchaToken
+                    )
+                    session = await state.updateCaptcha(key: sessionKey, token: freshCaptcha!)
+                    notifySessionUpdated(accountId: accountId, session: session)
+                } catch {
+                    lastAppCaptchaError = error.localizedDescription
+                }
+            }
+
+            if freshCaptcha == nil, let refresher = currentCaptchaRefresher() {
+                let req = XunleiCaptchaFetchRequest(
+                    clientId: clientId,
+                    accessToken: session.accessToken,
+                    refreshToken: session.refreshToken,
+                    userId: resolveUserId(accessToken: session.accessToken)
+                )
+                if let webRes = await state.coalescedCaptcha(key: sessionKey, operation: {
+                    await refresher(req)
+                }), !webRes.captchaToken.isEmpty {
+                    freshCaptcha = webRes.captchaToken
+                    session = await state.updateCaptcha(
+                        key: sessionKey,
+                        token: webRes.captchaToken,
+                        deviceId: webRes.primaryDeviceId
+                    )
+                    syncDeviceId(in: &mutableQuery, deviceId: session.deviceId)
+                    notifySessionUpdated(accountId: accountId, session: session)
+                    if let alt = webRes.altDeviceId, !alt.isEmpty, alt != session.deviceId {
+                        altDeviceId = alt
+                    }
+                }
+            }
+
+            if freshCaptcha == nil && !isAppToken {
+                do {
+                    freshCaptcha = try await initCaptcha(
+                        action: action,
+                        accessToken: session.accessToken,
+                        deviceId: session.deviceId,
+                        currentCaptcha: session.captchaToken
+                    )
+                    session = await state.updateCaptcha(key: sessionKey, token: freshCaptcha!)
+                    notifySessionUpdated(accountId: accountId, session: session)
+                } catch {
+                    lastAppCaptchaError = error.localizedDescription
+                }
+            }
+
+            guard let freshCaptcha, !freshCaptcha.isEmpty else {
+                if let lastAppCaptchaError, !lastAppCaptchaError.isEmpty {
+                    throw PanApiError(lastAppCaptchaError)
+                }
+                throw PanApiError("迅雷云盘要求验证码，但自动申请 captcha_token 失败：\(first.errorText.prefix(200))")
+            }
+
+            let second = try await sendOnce(
+                url: url,
+                query: mutableQuery,
+                method: method,
+                body: body,
+                session: session
+            )
+            if second.ok {
+                return second.payload
+            }
+
+            // Fallback: web stores two distinct deviceIds (localStorage vs Cookie)
+            if let alt = altDeviceId, !alt.isEmpty, alt != session.deviceId {
+                session = await state.updateDeviceId(key: sessionKey, deviceId: alt)
+                syncDeviceId(in: &mutableQuery, deviceId: session.deviceId)
+                notifySessionUpdated(accountId: accountId, session: session)
+                let third = try await sendOnce(
+                    url: url,
+                    query: mutableQuery,
+                    method: method,
+                    body: body,
+                    session: session
+                )
+                if third.ok {
+                    return third.payload
+                }
+                throw PanApiError("迅雷云盘要求验证码，切换备用设备号重试后仍失败：\(third.errorText.prefix(200))")
+            }
+
+            throw PanApiError("迅雷云盘要求验证码，刷新后仍失败：\(second.errorText.prefix(200))")
+        }
     }
 
     private func sendOnce(
@@ -759,22 +1113,20 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
         query: [(String, String)],
         method: String,
         body: Any?,
-        accessToken: String,
-        deviceId: String
+        session: AccountSession
     ) async throws -> (ok: Bool, payload: [String: Any], errorText: String) {
         guard let target = PanHttp.buildURL(url, query: query) else {
             throw PanApiError("迅雷 URL 构造失败")
         }
-        let captcha = await state.captchaToken
         var headers: [String: String] = [
-            "X-Device-Id": deviceId,
+            "X-Device-Id": session.deviceId,
             "X-Client-Version": XunleiConstants.clientVersion
         ]
-        if !accessToken.isEmpty {
-            headers["Authorization"] = "Bearer \(accessToken)"
+        if !session.accessToken.isEmpty {
+            headers["Authorization"] = "Bearer \(session.accessToken)"
         }
-        if !captcha.isEmpty {
-            headers["x-captcha-token"] = captcha
+        if !session.captchaToken.isEmpty {
+            headers["x-captcha-token"] = session.captchaToken
         }
         PanClientProfile.for(.xunlei).apply(to: &headers)
 
@@ -799,16 +1151,21 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
         throw PanApiError("迅雷云盘请求失败")
     }
 
-    private func initCaptcha(action: String, accessToken: String, deviceId: String) async throws -> String {
+    private func initCaptcha(
+        action: String,
+        accessToken: String,
+        deviceId: String,
+        currentCaptcha: String
+    ) async throws -> String {
+        let appDeviceId = XunleiProtocol.normalizeAppDeviceId(deviceId)
         let ts = XunleiProtocol.nowTimestamp()
-        let sign = try XunleiProtocol.captchaSign(deviceId: deviceId, timestamp: ts)
+        let sign = try XunleiProtocol.captchaSign(deviceId: appDeviceId, timestamp: ts)
         let uid = resolveUserId(accessToken: accessToken)
-        let currentCap = await state.captchaToken
 
         let body: [String: Any] = [
             "client_id": XunleiConstants.appClientId,
             "action": action,
-            "device_id": deviceId,
+            "device_id": appDeviceId,
             "redirect_uri": "xlaccsdk01://xunlei.com/callback?state=harbor",
             "meta": [
                 "client_version": XunleiConstants.appVersion,
@@ -817,16 +1174,16 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
                 "captcha_sign": sign,
                 "user_id": uid
             ],
-            "captcha_token": currentCap
+            "captcha_token": currentCaptcha
         ]
-        guard let url = URL(string: "\(XunleiConstants.authBase)/v1/shield/captcha/init") else {
+        guard let url = URL(string: "\(authBase)/v1/shield/captcha/init") else {
             throw PanApiError("无效的迅雷验证码 URL")
         }
         let headers: [String: String] = [
             "User-Agent": XunleiConstants.appUa,
             "Accept": "application/json;charset=UTF-8",
             "X-Client-Id": XunleiConstants.appClientId,
-            "X-Device-Id": deviceId,
+            "X-Device-Id": appDeviceId,
             "X-Client-Version": XunleiConstants.appVersion
         ]
         let (data, resp) = try await PanHttp.send(method: "POST", url: url, headers: headers, jsonBody: body)
