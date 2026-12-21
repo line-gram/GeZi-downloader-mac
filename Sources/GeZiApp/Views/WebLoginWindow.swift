@@ -4,7 +4,7 @@ import GeZiProviders
 import WebKit
 
 @MainActor
-public final class WebLoginWindowController: NSObject, NSWindowDelegate {
+public final class WebLoginWindowController: NSObject, NSWindowDelegate, WKUIDelegate {
     public static let shared = WebLoginWindowController()
 
     private var window: NSWindow?
@@ -12,17 +12,39 @@ public final class WebLoginWindowController: NSObject, NSWindowDelegate {
     private var statusLabel: NSTextField?
     private var pollTimer: Timer?
     private var currentPan: PanKind = .quark
-    private var onComplete: ((String, [String: String]) -> Void)?
+    private var validator: ((String, [String: String]) async -> AccountVerifyResult)?
+    private var onVerified: ((PanAccount) -> Void)?
+    private var openGeneration: Int = 0
+    private var isValidating = false
+    private var lastFailedCredential: String?
     private var completed = false
     public private(set) var isXunleiLoginWindowOpen = false
 
+    private static let sessionDataTypes: Set<String> = [
+        WKWebsiteDataTypeCookies,
+        WKWebsiteDataTypeLocalStorage,
+        WKWebsiteDataTypeSessionStorage,
+        WKWebsiteDataTypeIndexedDBDatabases
+    ]
+
     private static let desktopChromeUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
-    public func open(panKind: PanKind, onComplete: @escaping (String, [String: String]) -> Void) {
+    public func open(
+        panKind: PanKind,
+        clearSessionOnStart: Bool = true,
+        validator: @escaping (String, [String: String]) async -> AccountVerifyResult,
+        onVerified: @escaping (PanAccount) -> Void
+    ) {
         closeCurrent()
+        openGeneration &+= 1
+        let myGen = openGeneration
+
         self.currentPan = panKind
-        self.onComplete = onComplete
+        self.validator = validator
+        self.onVerified = onVerified
         self.completed = false
+        self.isValidating = false
+        self.lastFailedCredential = nil
         self.isXunleiLoginWindowOpen = (panKind == .xunlei)
 
         let cfg = WKWebViewConfiguration()
@@ -30,20 +52,27 @@ public final class WebLoginWindowController: NSObject, NSWindowDelegate {
 
         let wv = WKWebView(frame: NSRect(x: 0, y: 44, width: 960, height: 640), configuration: cfg)
         wv.customUserAgent = (panKind == .xunlei) ? XunleiConstants.desktopUa : Self.desktopChromeUA
+        wv.uiDelegate = self
         wv.autoresizingMask = [.width, .height]
 
         let footer = NSView(frame: NSRect(x: 0, y: 0, width: 960, height: 44))
         footer.autoresizingMask = [.width, .maxYMargin]
 
-        let label = NSTextField(labelWithString: "请在上方网页中登录 \(panKind.displayName)，登录完成后将自动捕获凭据…")
-        label.frame = NSRect(x: 16, y: 12, width: 620, height: 20)
+        let label = NSTextField(labelWithString: "请在上方网页中登录 \(panKind.displayName)，登录验证通过后将自动保存并关闭窗口…")
+        label.frame = NSRect(x: 16, y: 12, width: 640, height: 20)
         label.font = NSFont.systemFont(ofSize: 12)
         label.autoresizingMask = [.width]
         footer.addSubview(label)
 
+        let clearBtn = NSButton(title: "清空会话", target: self, action: #selector(onClearSession))
+        clearBtn.bezelStyle = .rounded
+        clearBtn.frame = NSRect(x: 668, y: 8, width: 100, height: 28)
+        clearBtn.autoresizingMask = [.minXMargin]
+        footer.addSubview(clearBtn)
+
         let manualBtn = NSButton(title: "手动读取当前凭据", target: self, action: #selector(onManualExtract))
         manualBtn.bezelStyle = .rounded
-        manualBtn.frame = NSRect(x: 780, y: 8, width: 164, height: 28)
+        manualBtn.frame = NSRect(x: 778, y: 8, width: 166, height: 28)
         manualBtn.autoresizingMask = [.minXMargin]
         footer.addSubview(manualBtn)
 
@@ -70,13 +99,37 @@ public final class WebLoginWindowController: NSObject, NSWindowDelegate {
         self.statusLabel = label
 
         let targetURL = loginURL(for: panKind)
-        wv.load(URLRequest(url: targetURL))
+        Task { @MainActor [weak self] in
+            if clearSessionOnStart && panKind == .xunlei {
+                self?.statusLabel?.stringValue = "正在清理上次的网页会话…"
+                await cfg.websiteDataStore.removeData(ofTypes: Self.sessionDataTypes, modifiedSince: .distantPast)
+            }
+            guard let self, self.openGeneration == myGen, !self.completed, let activeWV = self.webView else { return }
+            self.statusLabel?.stringValue = "请在上方网页中登录 \(panKind.displayName)，登录验证通过后将自动保存并关闭窗口…"
+            activeWV.load(URLRequest(url: targetURL))
+            self.startPollingTimer()
+        }
+    }
 
+    private func startPollingTimer() {
+        pollTimer?.invalidate()
         pollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.pollCredentials()
             }
         }
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if navigationAction.targetFrame == nil {
+            webView.load(navigationAction.request)
+        }
+        return nil
     }
 
     private func loginURL(for pan: PanKind) -> URL {
@@ -92,8 +145,34 @@ public final class WebLoginWindowController: NSObject, NSWindowDelegate {
         pollCredentials(forceFeedback: true)
     }
 
+    @objc private func onClearSession() {
+        guard let wv = webView else { return }
+        let myGen = openGeneration
+        pollTimer?.invalidate()
+        pollTimer = nil
+        isValidating = false
+        lastFailedCredential = nil
+        statusLabel?.stringValue = "正在清空内嵌浏览器会话…"
+        let pan = currentPan
+        let baseURL = loginURL(for: pan)
+
+        Task { @MainActor [weak self] in
+            await wv.configuration.websiteDataStore.removeData(ofTypes: Self.sessionDataTypes, modifiedSince: .distantPast)
+            _ = try? await wv.evaluateJavaScript("try{localStorage.clear();}catch(e){}try{sessionStorage.clear();}catch(e){}")
+            guard let self, self.openGeneration == myGen, !self.completed, let activeWV = self.webView else { return }
+            let sep = baseURL.absoluteString.contains("?") ? "&" : "?"
+            if let reloadURL = URL(string: "\(baseURL.absoluteString)\(sep)_r=\(Int64(Date().timeIntervalSince1970 * 1000))") {
+                activeWV.load(URLRequest(url: reloadURL))
+            } else {
+                activeWV.load(URLRequest(url: baseURL))
+            }
+            self.statusLabel?.stringValue = "已清空会话，请重新登录 \(pan.displayName)…"
+            self.startPollingTimer()
+        }
+    }
+
     private func pollCredentials(forceFeedback: Bool = false) {
-        guard !completed, let wv = webView else { return }
+        guard !completed, !isValidating, let wv = webView else { return }
 
         switch currentPan {
         case .quark, .uc:
@@ -106,7 +185,7 @@ public final class WebLoginWindowController: NSObject, NSWindowDelegate {
                     for c in filtered { dict[c.name] = c.value }
                     if let pus = dict["__pus"], !pus.isEmpty,
                        let puus = dict["__puus"], !puus.isEmpty {
-                        self.finishLogin(credential: PanHttp.joinCookies(dict), meta: [:])
+                        self.verifyAndMaybeFinish(credential: PanHttp.joinCookies(dict), meta: [:], forceFeedback: forceFeedback)
                     } else if forceFeedback {
                         self.statusLabel?.stringValue = "尚未检测到完整登录 Cookie（已读到 \(dict.count) 项），请先完成网页登录。"
                     }
@@ -140,7 +219,7 @@ public final class WebLoginWindowController: NSObject, NSWindowDelegate {
                     if let jsonStr = result as? String, !jsonStr.isEmpty {
                         let parsed = AliyunProvider.parseCredential(jsonStr)
                         if !parsed.refreshToken.isEmpty {
-                            self.finishLogin(credential: parsed.refreshToken, meta: [:])
+                            self.verifyAndMaybeFinish(credential: parsed.refreshToken, meta: [:], forceFeedback: forceFeedback)
                             return
                         }
                     }
@@ -155,8 +234,17 @@ public final class WebLoginWindowController: NSObject, NSWindowDelegate {
             (function(){
                 try {
                     var CID = 'Xqp0kJBXWhwaTpB6';
-                    function raw(k){ try { var v = localStorage.getItem(k); return v === null ? '' : v; } catch(e){ return ''; } }
-                    function allKeys(){ var ks = []; try { for (var i=0; i<localStorage.length; i++) ks.push(localStorage.key(i)); } catch(e){} return ks; }
+                    function raw(k){
+                        try { var v = localStorage.getItem(k); if (v !== null && v !== '') return v; } catch(e){}
+                        try { var sv = sessionStorage.getItem(k); if (sv !== null && sv !== '') return sv; } catch(e){}
+                        return '';
+                    }
+                    function allKeys(){
+                        var ks = [];
+                        try { for (var i=0; i<localStorage.length; i++) ks.push(localStorage.key(i)); } catch(e){}
+                        try { for (var j=0; j<sessionStorage.length; j++) { var sk = sessionStorage.key(j); if (ks.indexOf(sk) === -1) ks.push(sk); } } catch(e){}
+                        return ks;
+                    }
                     function parseObj(s){
                         if (!s || typeof s !== 'string') return null;
                         try { var o = JSON.parse(s); return (o && typeof o === 'object') ? o : null; } catch(e){ return null; }
@@ -269,7 +357,11 @@ public final class WebLoginWindowController: NSObject, NSWindowDelegate {
                     if let jsonStr = result as? String, !jsonStr.isEmpty {
                         let parsed = XunleiProvider.parseCredential(jsonStr)
                         if !parsed.accessToken.isEmpty {
-                            self.finishLogin(credential: jsonStr, meta: parsed.deviceId.isEmpty ? [:] : ["deviceId": parsed.deviceId])
+                            self.verifyAndMaybeFinish(
+                                credential: jsonStr,
+                                meta: parsed.deviceId.isEmpty ? [:] : ["deviceId": parsed.deviceId],
+                                forceFeedback: forceFeedback
+                            )
                             return
                         }
                     }
@@ -281,18 +373,48 @@ public final class WebLoginWindowController: NSObject, NSWindowDelegate {
         }
     }
 
-    private func finishLogin(credential: String, meta: [String: String]) {
+    private func verifyAndMaybeFinish(credential: String, meta: [String: String], forceFeedback: Bool) {
+        guard !completed, !isValidating, let validator else { return }
+        if !forceFeedback && credential == lastFailedCredential {
+            return
+        }
+        let myGen = openGeneration
+        isValidating = true
+        statusLabel?.stringValue = "已检测到凭据，正在向服务端验证…"
+
+        Task { @MainActor [weak self] in
+            let result = await validator(credential, meta)
+            guard let self, self.openGeneration == myGen, !self.completed else { return }
+            self.isValidating = false
+            if result.isValid {
+                self.finishVerifiedLogin(account: result.account)
+                return
+            }
+            self.lastFailedCredential = credential
+            if forceFeedback {
+                let reason = result.errorMessage ?? "已过期或未登录"
+                self.statusLabel?.stringValue = "当前凭据未通过验证（\(reason)），请先完成网页登录或点「清空会话」。"
+            } else if self.currentPan == .xunlei && XunleiProvider.parseCredential(credential).captchaToken.isEmpty {
+                self.statusLabel?.stringValue = "已检测到登录态，正在等待迅雷页面初始化安全凭证…"
+            } else {
+                self.statusLabel?.stringValue = "检测到旧会话已失效，请在上方网页重新登录（或点「清空会话」）…"
+            }
+        }
+    }
+
+    private func finishVerifiedLogin(account: PanAccount) {
         guard !completed else { return }
         completed = true
         pollTimer?.invalidate()
         pollTimer = nil
-        let cb = onComplete
-        onComplete = nil
+        let cb = onVerified
+        onVerified = nil
         closeCurrent()
-        cb?(credential, meta)
+        cb?(account)
     }
 
     private func closeCurrent() {
+        openGeneration &+= 1
         pollTimer?.invalidate()
         pollTimer = nil
         if let wv = webView {
@@ -302,7 +424,10 @@ public final class WebLoginWindowController: NSObject, NSWindowDelegate {
             webView = nil
         }
         statusLabel = nil
-        onComplete = nil
+        validator = nil
+        onVerified = nil
+        isValidating = false
+        lastFailedCredential = nil
         isXunleiLoginWindowOpen = false
 
         guard let win = window else { return }
@@ -317,6 +442,7 @@ public final class WebLoginWindowController: NSObject, NSWindowDelegate {
     }
 
     public func windowWillClose(_ notification: Notification) {
+        openGeneration &+= 1
         pollTimer?.invalidate()
         pollTimer = nil
         if let wv = webView {
@@ -326,7 +452,10 @@ public final class WebLoginWindowController: NSObject, NSWindowDelegate {
             webView = nil
         }
         statusLabel = nil
-        onComplete = nil
+        validator = nil
+        onVerified = nil
+        isValidating = false
+        lastFailedCredential = nil
         isXunleiLoginWindowOpen = false
         if let win = window {
             window = nil

@@ -127,6 +127,14 @@ final class XunleiProtocolTests: XCTestCase {
                     })
                     return
 
+                if parsed.path == "/drive/v1/about":
+                    auth = self.headers.get("Authorization", "")
+                    if "recovered-token" in auth:
+                        self._send_json(200, {"name": "FreshUser", "quota": {"limit": 1000, "usage": 100}})
+                        return
+                    self._send_json(401, {"error": "unauthenticated", "error_description": "token expired"})
+                    return
+
                 self._send_json(404, {"error": "not_found"})
 
             def do_POST(self):
@@ -371,5 +379,34 @@ final class XunleiProtocolTests: XCTestCase {
         let files = try await provider.listShareFiles(session: session, parentFid: "", account: acc)
         XCTAssertEqual(files.count, 1)
         XCTAssertEqual(files.first?.name, "shared.zip")
+    }
+
+    func testVerifyAccountRejectsExpiredCandidateAndAcceptsFreshCandidate() async throws {
+        let port = try startMockXunleiServer()
+        let provider = XunleiProvider(
+            apiBase: "http://127.0.0.1:\(port)",
+            authBase: "http://127.0.0.1:\(port)"
+        )
+
+        let expiredJwt = makeFakeJWT(aud: XunleiConstants.webClientId) + ".expired-token"
+        let expiredAcc = PanAccount(
+            id: "xl-verify-expired",
+            panKind: .xunlei,
+            credential: XunleiProvider.encodeCredential(accessToken: expiredJwt, refreshToken: "stale-rt", deviceId: "wdi10.old")
+        )
+        let expiredResult = await provider.verifyAccount(expiredAcc)
+        XCTAssertFalse(expiredResult.isValid)
+        XCTAssertEqual(expiredResult.account.status, .needsRenew)
+
+        let freshJwt = makeFakeJWT(aud: XunleiConstants.webClientId) + ".recovered-token"
+        let freshAcc = PanAccount(
+            id: "xl-verify-fresh",
+            panKind: .xunlei,
+            credential: XunleiProvider.encodeCredential(accessToken: freshJwt, refreshToken: "new-rt", deviceId: "wdi10.fresh")
+        )
+        let freshResult = await provider.verifyAccount(freshAcc)
+        XCTAssertTrue(freshResult.isValid)
+        XCTAssertEqual(freshResult.account.nickname, "FreshUser")
+        XCTAssertEqual(freshResult.account.status, .loggedIn)
     }
 }

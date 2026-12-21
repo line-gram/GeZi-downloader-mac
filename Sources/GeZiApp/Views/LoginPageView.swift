@@ -94,11 +94,16 @@ public struct LoginPageView: View {
                         }
                     }
                     Button("内嵌网页登录") {
-                        WebLoginWindowController.shared.open(panKind: pan) { cred, meta in
-                            Task {
-                                _ = await appState.saveOrUpdateCredential(panKind: pan, credential: cred, extraMeta: meta)
+                        WebLoginWindowController.shared.open(
+                            panKind: pan,
+                            clearSessionOnStart: true,
+                            validator: { cred, meta in
+                                await appState.verifyCandidateCredential(panKind: pan, credential: cred, extraMeta: meta)
+                            },
+                            onVerified: { verifiedAccount in
+                                appState.completeVerifiedLogin(verifiedAccount)
                             }
-                        }
+                        )
                     }
                     Button("手动粘贴 Cookie / 令牌") {
                         appState.manualLoginSheetPan = pan

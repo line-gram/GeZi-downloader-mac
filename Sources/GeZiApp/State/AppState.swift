@@ -476,15 +476,23 @@ public final class AppState: ObservableObject {
         showToast("已移除\(account.panKind.displayName)账号", tone: .info)
     }
 
-    public func saveOrUpdateCredential(panKind: PanKind, credential: String, extraMeta: [String: String] = [:]) async -> Bool {
+    public func verifyCandidateCredential(panKind: PanKind, credential: String, extraMeta: [String: String] = [:]) async -> AccountVerifyResult {
         let candidate = PanAccount(panKind: panKind, credential: credential, extraMeta: extraMeta)
         let provider = registry.provider(for: panKind)
-        let result = await provider.verifyAccount(candidate)
+        return await provider.verifyAccount(candidate)
+    }
+
+    public func completeVerifiedLogin(_ account: PanAccount) {
+        upsertAccount(account)
+        log("\(account.panKind.displayName)登录成功：\(account.nickname)", category: "Auth")
+        showToast("\(account.panKind.displayName)登录成功：\(account.nickname)", tone: .success)
+    }
+
+    public func saveOrUpdateCredential(panKind: PanKind, credential: String, extraMeta: [String: String] = [:]) async -> Bool {
+        let result = await verifyCandidateCredential(panKind: panKind, credential: credential, extraMeta: extraMeta)
 
         if result.isValid {
-            upsertAccount(result.account)
-            log("\(panKind.displayName)登录成功：\(result.account.nickname)", category: "Auth")
-            showToast("\(panKind.displayName)登录成功：\(result.account.nickname)", tone: .success)
+            completeVerifiedLogin(result.account)
             return true
         } else {
             log("\(panKind.displayName)凭据校验失败：\(result.errorMessage ?? "未知错误")", level: "WARN", category: "Auth")
