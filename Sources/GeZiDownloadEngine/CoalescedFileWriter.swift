@@ -18,14 +18,17 @@ public enum FileWriterError: Error, LocalizedError {
     }
 }
 
-/// Thread-safe, actor-isolated single-file writer using POSIX `pwrite` + pooled write coalescing.
-/// Guarantees `flushAndSync()` writes all buffered slices and calls `fsync()` before returning.
-public actor CoalescedFileWriter {
+/// Thread-safe single-file writer using parallel POSIX `pwrite` + pooled write coalescing.
+/// `flushPendingToKernel()` writes all buffered slices to the OS page cache without `fsync`.
+/// `flushAndSync()` writes all buffered slices and calls `fsync()` before returning.
+public final class CoalescedFileWriter: @unchecked Sendable {
     private struct BufferedSlice {
         let offset: Int64
         let data: Data
     }
 
+    private let stateLock = NSLock()
+    private let ioGroup = DispatchGroup()
     private var fd: Int32 = -1
     private let filePath: String
     private var pending: [BufferedSlice] = []
@@ -33,7 +36,7 @@ public actor CoalescedFileWriter {
     private let maxBufferedBytes: Int
     private var isClosed = false
 
-    public init(filePath: String, expectedSize: Int64, maxBufferedBytes: Int = 4 * 1024 * 1024) throws {
+    public init(filePath: String, expectedSize: Int64, maxBufferedBytes: Int = 8 * 1024 * 1024) throws {
         self.filePath = filePath
         self.maxBufferedBytes = max(512 * 1024, maxBufferedBytes)
 
@@ -61,38 +64,117 @@ public actor CoalescedFileWriter {
     }
 
     public func write(offset: Int64, data: Data) throws {
-        guard !isClosed, fd >= 0, !data.isEmpty else { return }
+        guard !data.isEmpty else { return }
+
+        var toFlush: [BufferedSlice] = []
+        var localFd: Int32 = -1
+
+        stateLock.lock()
+        guard !isClosed, fd >= 0 else {
+            stateLock.unlock()
+            return
+        }
         pending.append(BufferedSlice(offset: offset, data: data))
         pendingBytes += data.count
         if pendingBytes >= maxBufferedBytes {
-            try drainPending()
+            toFlush = pending
+            pending = []
+            pendingBytes = 0
+            localFd = fd
+            ioGroup.enter()
+        }
+        stateLock.unlock()
+
+        if !toFlush.isEmpty {
+            defer { ioGroup.leave() }
+            try flushSlices(toFlush, fd: localFd)
         }
     }
 
+    public func flushPendingToKernel() throws {
+        var toFlush: [BufferedSlice] = []
+        var localFd: Int32 = -1
+
+        stateLock.lock()
+        guard !isClosed, fd >= 0 else {
+            stateLock.unlock()
+            return
+        }
+        if !pending.isEmpty {
+            toFlush = pending
+            pending = []
+            pendingBytes = 0
+            localFd = fd
+            ioGroup.enter()
+        }
+        stateLock.unlock()
+
+        if !toFlush.isEmpty {
+            defer { ioGroup.leave() }
+            try flushSlices(toFlush, fd: localFd)
+        }
+        ioGroup.wait()
+    }
+
     public func flushAndSync() throws {
-        guard !isClosed, fd >= 0 else { return }
-        try drainPending()
-        if Darwin.fsync(fd) != 0 {
+        try flushPendingToKernel()
+        stateLock.lock()
+        let localFd = isClosed ? -1 : fd
+        stateLock.unlock()
+        guard localFd >= 0 else { return }
+        if Darwin.fsync(localFd) != 0 {
             throw FileWriterError.syncFailed(errno)
         }
     }
 
     public func close() throws {
-        guard !isClosed else { return }
-        try? flushAndSync()
-        if fd >= 0 {
-            Darwin.close(fd)
-            fd = -1
+        var toFlush: [BufferedSlice] = []
+        var localFd: Int32 = -1
+
+        stateLock.lock()
+        if isClosed {
+            stateLock.unlock()
+            return
         }
         isClosed = true
+        localFd = fd
+        if !pending.isEmpty, localFd >= 0 {
+            toFlush = pending
+            pending = []
+            pendingBytes = 0
+            ioGroup.enter()
+        }
+        stateLock.unlock()
+
+        var flushError: Error?
+        if !toFlush.isEmpty {
+            do {
+                try flushSlices(toFlush, fd: localFd)
+            } catch {
+                flushError = error
+            }
+            ioGroup.leave()
+        }
+        ioGroup.wait()
+
+        if localFd >= 0 {
+            _ = Darwin.fsync(localFd)
+            Darwin.close(localFd)
+        }
+
+        stateLock.lock()
+        fd = -1
+        stateLock.unlock()
+
+        if let flushError {
+            throw flushError
+        }
     }
 
-    private func drainPending() throws {
-        guard !pending.isEmpty, fd >= 0 else { return }
+    private func flushSlices(_ slices: [BufferedSlice], fd: Int32) throws {
+        guard !slices.isEmpty, fd >= 0 else { return }
         // Sort by offset to minimize HDD head seeks when draining coalesced batches
-        let sorted = pending.sorted { $0.offset < $1.offset }
-        pending.removeAll(keepingCapacity: true)
-        pendingBytes = 0
+        let sorted = slices.sorted { $0.offset < $1.offset }
 
         // Coalesce contiguous slices up to 4MB chunks
         var batchOffset: Int64 = -1
@@ -101,13 +183,15 @@ public actor CoalescedFileWriter {
 
         func commitBatch() throws {
             guard batchOffset >= 0, !batchData.isEmpty else { return }
-            try writeExact(offset: batchOffset, data: batchData)
+            try writeExact(fd: fd, offset: batchOffset, data: batchData)
             batchData.removeAll(keepingCapacity: true)
             batchOffset = -1
         }
 
         for slice in sorted {
-            if batchOffset >= 0 && slice.offset == batchOffset + Int64(batchData.count) && (batchData.count + slice.data.count) <= 4 * 1024 * 1024 {
+            if batchOffset >= 0
+                && slice.offset == batchOffset + Int64(batchData.count)
+                && (batchData.count + slice.data.count) <= 4 * 1024 * 1024 {
                 batchData.append(slice.data)
             } else {
                 try commitBatch()
@@ -118,7 +202,7 @@ public actor CoalescedFileWriter {
         try commitBatch()
     }
 
-    private func writeExact(offset: Int64, data: Data) throws {
+    private func writeExact(fd: Int32, offset: Int64, data: Data) throws {
         try data.withUnsafeBytes { rawBuf in
             guard let base = rawBuf.baseAddress else { return }
             var totalWritten = 0

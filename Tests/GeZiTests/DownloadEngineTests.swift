@@ -28,17 +28,29 @@ final class DownloadEngineTests: XCTestCase {
         let srcFile = tempDir.appendingPathComponent("fixture.bin")
         try sourcePayload.write(to: srcFile)
 
+        let bulkFile = tempDir.appendingPathComponent("bulk16mb.bin")
+        var bulkData = Data()
+        bulkData.reserveCapacity(16 * 1024 * 1024)
+        for _ in 0..<16 {
+            bulkData.append(sourcePayload.prefix(1024 * 1024))
+        }
+        try bulkData.write(to: bulkFile)
+
         // Start local Python HTTP server supporting Range requests
         let script = """
         import http.server, os, re, sys, threading
         FILE_PATH = sys.argv[1]
         FILE_SIZE = os.path.getsize(FILE_PATH)
+        BULK_PATH = sys.argv[2]
+        BULK_SIZE = os.path.getsize(BULK_PATH)
         STATE_LOCK = threading.Lock()
         COUNTERS = {'flaky_preflight': 0, 'flaky_mid': 0}
 
         class RangeHandler(http.server.BaseHTTPRequestHandler):
             def log_message(self, format, *args): pass
             def do_GET(self):
+                serve_path = BULK_PATH if self.path == '/bulk16mb.bin' else FILE_PATH
+                serve_size = BULK_SIZE if self.path == '/bulk16mb.bin' else FILE_SIZE
                 if self.path == '/expired.bin':
                     self.send_response(412)
                     self.send_header('Content-Length', '0')
@@ -75,8 +87,8 @@ final class DownloadEngineTests: XCTestCase {
                     m = re.match(r'bytes=(\\d+)-(\\d*)', rng)
                     if m:
                         start = int(m.group(1))
-                        end = int(m.group(2)) if m.group(2) else FILE_SIZE - 1
-                        end = min(end, FILE_SIZE - 1)
+                        end = int(m.group(2)) if m.group(2) else serve_size - 1
+                        end = min(end, serve_size - 1)
                         if self.path == '/flaky-mid.bin' and start > 0:
                             with STATE_LOCK:
                                 COUNTERS['flaky_mid'] += 1
@@ -90,15 +102,15 @@ final class DownloadEngineTests: XCTestCase {
                         self.send_response(206)
                         self.send_header('Content-Type', 'application/octet-stream')
                         self.send_header('Accept-Ranges', 'bytes')
-                        self.send_header('Content-Range', f'bytes {start}-{end}/{FILE_SIZE}')
+                        self.send_header('Content-Range', f'bytes {start}-{end}/{serve_size}')
                         self.send_header('Content-Length', str(length))
                         self.send_header('ETag', '"test-etag-v1"')
                         self.end_headers()
-                        with open(FILE_PATH, 'rb') as f:
+                        with open(serve_path, 'rb') as f:
                             f.seek(start)
                             rem = length
                             while rem > 0:
-                                chunk = f.read(min(65536, rem))
+                                chunk = f.read(min(262144, rem))
                                 if not chunk: break
                                 self.wfile.write(chunk)
                                 rem -= len(chunk)
@@ -106,10 +118,10 @@ final class DownloadEngineTests: XCTestCase {
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/octet-stream')
                 self.send_header('Accept-Ranges', 'bytes')
-                self.send_header('Content-Length', str(FILE_SIZE))
+                self.send_header('Content-Length', str(serve_size))
                 self.send_header('ETag', '"test-etag-v1"')
                 self.end_headers()
-                with open(FILE_PATH, 'rb') as f:
+                with open(serve_path, 'rb') as f:
                     self.wfile.write(f.read())
 
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), RangeHandler)
@@ -121,7 +133,7 @@ final class DownloadEngineTests: XCTestCase {
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        proc.arguments = [scriptFile.path, srcFile.path]
+        proc.arguments = [scriptFile.path, srcFile.path, bulkFile.path]
         let outPipe = Pipe()
         proc.standardOutput = outPipe
         proc.standardError = Pipe()
@@ -594,5 +606,49 @@ final class DownloadEngineTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: outDir.appendingPathComponent("resume.bin").path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: nestedDest + ".gezi.part"))
         XCTAssertFalse(FileManager.default.fileExists(atPath: nestedDest + ".gezi.resume"))
+    }
+
+    func testHighThroughputBulkStreamingSaturatesLocalhost() async throws {
+        let bulkFile = tempDir.appendingPathComponent("bulk16mb.bin")
+        let bulkData = try Data(contentsOf: bulkFile)
+        let expectedSha = SHA256.hash(data: bulkData).map { String(format: "%02x", $0) }.joined()
+        let expectedSize = Int64(bulkData.count)
+
+        let outDir = tempDir.appendingPathComponent("out_bench", isDirectory: true)
+        let engine = FusionDownloadEngine()
+        let link = DownloadLink(
+            panKind: .xunlei,
+            fid: "f-bench",
+            filename: "bulk16mb.bin",
+            outputPath: "bulk16mb.bin",
+            url: "http://127.0.0.1:\(serverPort)/bulk16mb.bin",
+            size: expectedSize,
+            sha256: expectedSha
+        )
+        let job = DownloadJobRequest(
+            taskId: "t-bench",
+            link: link,
+            destinationDirectory: outDir.path,
+            accountFingerprint: "xunlei:id:bench",
+            connections: 8,
+            strictHashVerify: true,
+            followSystemProxy: false,
+            panConnectionLimit: 16
+        )
+
+        let start = ProcessInfo.processInfo.systemUptime
+        let outcome = try await engine.download(job: job, onProgress: { _ in })
+        let elapsed = max(0.001, ProcessInfo.processInfo.systemUptime - start)
+        let mbps = (Double(expectedSize) / (1024.0 * 1024.0)) / elapsed
+        print(String(format: "[BENCH] 16MB localhost download: %.1f MB/s (%.3fs)", mbps, elapsed))
+
+        guard case .completed(let finalPath, let totalBytes) = outcome else {
+            XCTFail("Expected completed outcome, got \(outcome)")
+            return
+        }
+        XCTAssertEqual(totalBytes, expectedSize)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: finalPath + ".gezi.part"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: finalPath + ".gezi.resume"))
+        XCTAssertGreaterThanOrEqual(mbps, 25.0, "Expected bulk streaming >= 25 MB/s on localhost, got \(mbps) MB/s")
     }
 }

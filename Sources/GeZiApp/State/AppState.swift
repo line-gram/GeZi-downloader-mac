@@ -918,11 +918,12 @@ public final class AppState: ObservableObject {
 
         let slots = maxConcurrent - runningCount
         let queuedBatch = Array(tasks.filter { $0.status == .queued }.suffix(slots))
+        let isTiny: (LiveDownloadTask) -> Bool = { $0.totalBytes > 0 && $0.totalBytes < 1 * 1024 * 1024 }
         var projectedByPan: [PanKind: Int] = [:]
-        for t in tasks where t.status == .downloading {
+        for t in tasks where t.status == .downloading && !isTiny(t) {
             projectedByPan[t.panKind, default: 0] += 1
         }
-        for t in queuedBatch {
+        for t in queuedBatch where !isTiny(t) {
             projectedByPan[t.panKind, default: 0] += 1
         }
         for task in queuedBatch {
@@ -952,8 +953,13 @@ public final class AppState: ObservableObject {
             isHdd: isHdd,
             hddCap: settings.hddConnectionCap
         )
-        let runningSamePan = max(plannedSamePan, tasks.filter { $0.status == .downloading && $0.panKind == task.panKind }.count)
-        let conns = max(1, panCap / max(1, runningSamePan))
+        let activeLargeSamePan = tasks.filter {
+            $0.status == .downloading
+                && $0.panKind == task.panKind
+                && !($0.totalBytes > 0 && $0.totalBytes < 1 * 1024 * 1024)
+        }.count
+        let runningSamePan = max(1, max(plannedSamePan, activeLargeSamePan))
+        let conns = PanConnBudget.softCap(panBudget: panCap, panRunning: runningSamePan)
 
         let worker = Task { [weak self] in
             guard let self else { return }

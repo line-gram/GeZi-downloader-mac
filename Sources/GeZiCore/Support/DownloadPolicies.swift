@@ -125,13 +125,10 @@ public enum DownloadSizing {
 
     public static func recommendedConnections(for fileBytes: Int64, maxAllowed: Int) -> Int {
         let cap = max(1, maxAllowed)
-        guard fileBytes > 0 else { return min(cap, 4) }
-        if fileBytes < 1 * 1024 * 1024 { return 1 }
-        if fileBytes < 8 * 1024 * 1024 { return min(cap, 4) }
-        if fileBytes < 64 * 1024 * 1024 { return min(cap, 16) }
-        if fileBytes < 256 * 1024 * 1024 { return min(cap, 64) }
-        if fileBytes < 1024 * 1024 * 1024 { return min(cap, 128) }
-        return cap
+        guard fileBytes > 0 else { return min(cap, 8) }
+        if fileBytes < 512 * 1024 { return 1 }
+        let maxBySlice = Int(max(1, fileBytes / minSliceBytes))
+        return max(1, min(cap, maxBySlice))
     }
 
     public static func initialChunkBytes(fileBytes: Int64, connections: Int) -> Int64 {
@@ -381,17 +378,31 @@ public enum AutoRetryPolicy {
 // MARK: - GlobalRateLimiter
 
 public actor GlobalRateLimiter {
+    private let fastLimitLock = NSLock()
+    nonisolated(unsafe) private var fastLimit: Int64
     private var limitBytesPerSec: Int64
     private var availableTokens: Double = 0
     private var lastRefillTime: TimeInterval
 
     public init(limitBytesPerSec: Int64 = 0) {
-        self.limitBytesPerSec = max(0, limitBytesPerSec)
+        let normalized = max(0, limitBytesPerSec)
+        self.fastLimit = normalized
+        self.limitBytesPerSec = normalized
         self.lastRefillTime = ProcessInfo.processInfo.systemUptime
     }
 
+    public nonisolated var isRateLimited: Bool {
+        fastLimitLock.lock()
+        defer { fastLimitLock.unlock() }
+        return fastLimit > 0
+    }
+
     public func updateLimit(_ bytesPerSec: Int64) {
-        self.limitBytesPerSec = max(0, bytesPerSec)
+        let normalized = max(0, bytesPerSec)
+        fastLimitLock.lock()
+        self.fastLimit = normalized
+        fastLimitLock.unlock()
+        self.limitBytesPerSec = normalized
         self.availableTokens = Double(self.limitBytesPerSec)
         self.lastRefillTime = ProcessInfo.processInfo.systemUptime
     }

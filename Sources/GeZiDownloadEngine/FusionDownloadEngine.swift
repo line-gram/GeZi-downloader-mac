@@ -76,28 +76,22 @@ public struct DownloadJobRequest: Sendable {
 }
 
 public final class FusionDownloadEngine: @unchecked Sendable {
+    private static let sessionPoolSize = 16
+    private static let chunkFlushThreshold = 512 * 1024
+
     private let rateLimiterRef: GlobalRateLimiter
-    private let session: URLSession
-    private let noProxySession: URLSession
-    private let redirectDelegate = RedirectPreservingDelegate()
-
-    private actor ControlState {
-        var pausedTasks: Set<String> = []
-        var canceledTasks: Set<String> = []
-
-        func markPaused(_ id: String) { pausedTasks.insert(id) }
-        func markCanceled(_ id: String) { canceledTasks.insert(id) }
-        func clear(_ id: String) {
-            pausedTasks.remove(id)
-            canceledTasks.remove(id)
-        }
-        func isPaused(_ id: String) -> Bool { pausedTasks.contains(id) }
-        func isCanceled(_ id: String) -> Bool { canceledTasks.contains(id) }
-        func isStopped(_ id: String) -> Bool { pausedTasks.contains(id) || canceledTasks.contains(id) }
-    }
-
-    private let control = ControlState()
+    private let proxyPool: [ChunkStreamClient]
+    private let noProxyPool: [ChunkStreamClient]
+    private let control = TaskControlRegistry()
     private let connectionPool = PanConnectionPool()
+
+    public var rateLimiter: GlobalRateLimiter { rateLimiterRef }
+
+    public init(rateLimiter: GlobalRateLimiter = GlobalRateLimiter(limitBytesPerSec: 0)) {
+        self.rateLimiterRef = rateLimiter
+        self.proxyPool = (0..<Self.sessionPoolSize).map { ChunkStreamClient(followSystemProxy: true, index: $0) }
+        self.noProxyPool = (0..<Self.sessionPoolSize).map { ChunkStreamClient(followSystemProxy: false, index: $0) }
+    }
 
     private func withConnectionPermit<T: Sendable>(
         panKind: PanKind,
@@ -115,37 +109,12 @@ public final class FusionDownloadEngine: @unchecked Sendable {
         }
     }
 
-    public var rateLimiter: GlobalRateLimiter { rateLimiterRef }
-
-    public init(rateLimiter: GlobalRateLimiter = GlobalRateLimiter(limitBytesPerSec: 0)) {
-        self.rateLimiterRef = rateLimiter
-
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.httpShouldSetCookies = false
-        cfg.httpCookieStorage = nil
-        cfg.urlCache = nil
-        cfg.httpMaximumConnectionsPerHost = 256
-        cfg.timeoutIntervalForRequest = 30
-        cfg.timeoutIntervalForResource = 3600 * 6
-        self.session = URLSession(configuration: cfg, delegate: redirectDelegate, delegateQueue: nil)
-
-        let noProxyCfg = URLSessionConfiguration.ephemeral
-        noProxyCfg.httpShouldSetCookies = false
-        noProxyCfg.httpCookieStorage = nil
-        noProxyCfg.urlCache = nil
-        noProxyCfg.httpMaximumConnectionsPerHost = 256
-        noProxyCfg.connectionProxyDictionary = [:]
-        noProxyCfg.timeoutIntervalForRequest = 30
-        noProxyCfg.timeoutIntervalForResource = 3600 * 6
-        self.noProxySession = URLSession(configuration: noProxyCfg, delegate: redirectDelegate, delegateQueue: nil)
-    }
-
     public func requestPause(taskId: String) async {
-        await control.markPaused(taskId)
+        control.markPaused(taskId)
     }
 
     public func requestCancel(taskId: String) async {
-        await control.markCanceled(taskId)
+        control.markCanceled(taskId)
     }
 
     public func download(
@@ -153,8 +122,8 @@ public final class FusionDownloadEngine: @unchecked Sendable {
         onProgress: @escaping @Sendable (DownloadTaskProgress) -> Void,
         onRefreshLink: (@Sendable (Int?) async throws -> DownloadLink?)? = nil
     ) async throws -> DownloadExecutionOutcome {
-        await control.clear(job.taskId)
-        let activeSession = job.followSystemProxy ? session : noProxySession
+        control.clear(job.taskId)
+        let activePool = job.followSystemProxy ? proxyPool : noProxyPool
 
         // Resolve paths
         let relPath = sanitizeRelativePath(job.link.outputPath.isEmpty ? job.link.filename : job.link.outputPath)
@@ -180,7 +149,7 @@ public final class FusionDownloadEngine: @unchecked Sendable {
         let probe = try await preflightProbe(
             taskId: job.taskId,
             link: initialLink,
-            session: activeSession,
+            pool: activePool,
             panLimit: panLimit,
             linkState: linkState,
             onRefreshLink: onRefreshLink
@@ -225,7 +194,7 @@ public final class FusionDownloadEngine: @unchecked Sendable {
 
         let writer = try CoalescedFileWriter(filePath: partURL.path, expectedSize: totalBytes)
 
-        let initialDownloaded = await planner.totalDownloadedBytes()
+        let initialDownloaded = planner.totalDownloadedBytes()
         if initialDownloaded > 0 {
             onProgress(DownloadTaskProgress(
                 taskId: job.taskId,
@@ -234,34 +203,35 @@ public final class FusionDownloadEngine: @unchecked Sendable {
                 speedBytesPerSec: 0,
                 etaSeconds: nil,
                 activeConnections: 0,
-                lanes: await planner.laneTelemetries(limit: 24),
+                lanes: planner.laneTelemetries(limit: 24),
                 partFilePath: partURL.path,
                 resumeFilePath: resumeURL.path
             ))
         }
 
-        // Telemetry & Snapshot loop
+        // Telemetry & Snapshot loop (300ms UI progress, 2.5s non-fsync resume snapshot)
         let stopTelemetry = ManagedBool(false)
         let telemetryTask = Task {
-            var lastBytes = await planner.totalDownloadedBytes()
+            var lastBytes = planner.totalDownloadedBytes()
             var lastTime = ProcessInfo.processInfo.systemUptime
             var lastSnapshotBytes = lastBytes
+            var lastSnapshotTime = lastTime
             var emaSpeed: Double = 0
 
             while !stopTelemetry.get() {
-                try? await Task.sleep(nanoseconds: 500_000_000)
+                try? await Task.sleep(nanoseconds: 300_000_000)
                 if stopTelemetry.get() { break }
 
                 let now = ProcessInfo.processInfo.systemUptime
-                let dt = max(0.1, now - lastTime)
-                let curBytes = await planner.totalDownloadedBytes()
+                let dt = max(0.05, now - lastTime)
+                let curBytes = planner.totalDownloadedBytes()
                 let delta = max(0, curBytes - lastBytes)
                 let instSpeed = Double(delta) / dt
                 emaSpeed = emaSpeed == 0 ? instSpeed : (emaSpeed * 0.6 + instSpeed * 0.4)
                 lastBytes = curBytes
                 lastTime = now
 
-                let lanes = await planner.laneTelemetries(limit: 24)
+                let lanes = planner.laneTelemetries(limit: 24)
                 let activeConns = lanes.filter(\.isActive).count
                 let eta: Double? = (totalBytes > 0 && emaSpeed > 1)
                     ? Double(max(0, totalBytes - curBytes)) / emaSpeed
@@ -279,9 +249,11 @@ public final class FusionDownloadEngine: @unchecked Sendable {
                     resumeFilePath: resumeURL.path
                 ))
 
-                // 1s throttled resume snapshot: only if NOT paused and bytes progressed
-                if curBytes > lastSnapshotBytes, !(await control.isPaused(job.taskId)) {
-                    let chunks = await planner.snapshotChunks()
+                // 2.5s throttled resume snapshot without blocking download on fsync
+                if curBytes > lastSnapshotBytes,
+                   (now - lastSnapshotTime) >= 2.5,
+                   !control.isPaused(job.taskId) {
+                    let chunks = planner.snapshotChunks()
                     let activeLink = await linkState.current()
                     let snap = ResumeSnapshot(
                         taskId: job.taskId,
@@ -300,29 +272,27 @@ public final class FusionDownloadEngine: @unchecked Sendable {
                         chunks: chunks,
                         updatedAt: Date()
                     )
-                    // Honest flush before saving snapshot
-                    try? await writer.flushAndSync()
-                    if !stopTelemetry.get(), !Task.isCancelled, !(await control.isCanceled(job.taskId)) {
+                    try? writer.flushPendingToKernel()
+                    if !stopTelemetry.get(), !Task.isCancelled, !control.isCanceled(job.taskId) {
                         try? ResumeStore.save(snap, to: resumeURL)
                         lastSnapshotBytes = curBytes
+                        lastSnapshotTime = now
                     }
                 }
             }
         }
 
-        // Link holder protected by actor
-        // (linkState created before preflightProbe)
-
         do {
             try await withThrowingTaskGroup(of: Void.self) { group in
                 let workerCount = max(1, targetConnections)
-                for _ in 0..<workerCount {
+                for workerIdx in 0..<workerCount {
                     group.addTask {
                         try await self.workerLoop(
                             taskId: job.taskId,
+                            workerIndex: workerIdx,
                             planner: planner,
                             writer: writer,
-                            session: activeSession,
+                            pool: activePool,
                             panLimit: panLimit,
                             linkState: linkState,
                             supportsRanges: supportsRanges,
@@ -337,16 +307,16 @@ public final class FusionDownloadEngine: @unchecked Sendable {
             telemetryTask.cancel()
             _ = await telemetryTask.value
 
-            if await control.isCanceled(job.taskId) {
-                try? await writer.close()
+            if control.isCanceled(job.taskId) {
+                try? writer.close()
                 try? FileManager.default.removeItem(at: partURL)
                 ResumeStore.remove(at: resumeURL)
                 return .canceled
             }
 
-            if await control.isPaused(job.taskId) {
-                try? await writer.flushAndSync()
-                let chunks = await planner.snapshotChunks()
+            if control.isPaused(job.taskId) {
+                try? writer.flushAndSync()
+                let chunks = planner.snapshotChunks()
                 let latestLink = await linkState.current()
                 let snap = ResumeSnapshot(
                     taskId: job.taskId,
@@ -366,13 +336,13 @@ public final class FusionDownloadEngine: @unchecked Sendable {
                     updatedAt: Date()
                 )
                 try? ResumeStore.save(snap, to: resumeURL)
-                try? await writer.close()
+                try? writer.close()
                 return .paused(downloadedBytes: snap.downloadedBytes, totalBytes: totalBytes)
             }
 
             // Transient or terminal error: honest flush + keep resume snapshot for auto/manual retry
-            try? await writer.flushAndSync()
-            let chunks = await planner.snapshotChunks()
+            try? writer.flushAndSync()
+            let chunks = planner.snapshotChunks()
             let latestLink = await linkState.current()
             let snap = ResumeSnapshot(
                 taskId: job.taskId,
@@ -392,7 +362,7 @@ public final class FusionDownloadEngine: @unchecked Sendable {
                 updatedAt: Date()
             )
             try? ResumeStore.save(snap, to: resumeURL)
-            try? await writer.close()
+            try? writer.close()
             throw error
         }
 
@@ -401,21 +371,21 @@ public final class FusionDownloadEngine: @unchecked Sendable {
         _ = await telemetryTask.value
 
         // Check pause/cancel that raced right at completion
-        if await control.isCanceled(job.taskId) {
-            try? await writer.close()
+        if control.isCanceled(job.taskId) {
+            try? writer.close()
             try? FileManager.default.removeItem(at: partURL)
             ResumeStore.remove(at: resumeURL)
             return .canceled
         }
-        if await control.isPaused(job.taskId) {
-            try? await writer.flushAndSync()
-            try? await writer.close()
-            let dl = await planner.totalDownloadedBytes()
+        if control.isPaused(job.taskId) {
+            try? writer.flushAndSync()
+            try? writer.close()
+            let dl = planner.totalDownloadedBytes()
             return .paused(downloadedBytes: dl, totalBytes: totalBytes)
         }
 
-        try await writer.flushAndSync()
-        try await writer.close()
+        try writer.flushAndSync()
+        try writer.close()
 
         // Optional strict hash verification
         let finalLink = await linkState.current()
@@ -449,22 +419,125 @@ public final class FusionDownloadEngine: @unchecked Sendable {
 
     // MARK: - Worker Loop
 
+    private final class ChunkAttemptState: @unchecked Sendable {
+        let lock = NSLock()
+        let chunkId: Int
+        let startOffset: Int64
+        let supportsRanges: Bool
+        let urlHost: String
+        let planner: ChunkPlanner
+        let writer: CoalescedFileWriter
+
+        var buffer = Data()
+        var writeOffset: Int64
+        var downloadedDelta: Int64 = 0
+        var batchStart: TimeInterval
+        var authStatus: Int?
+        var httpError: DownloadEngineError?
+        var endReachedByPlanner = false
+
+        init(
+            chunkId: Int,
+            startOffset: Int64,
+            supportsRanges: Bool,
+            urlHost: String,
+            planner: ChunkPlanner,
+            writer: CoalescedFileWriter
+        ) {
+            self.chunkId = chunkId
+            self.startOffset = startOffset
+            self.writeOffset = startOffset
+            self.supportsRanges = supportsRanges
+            self.urlHost = urlHost
+            self.planner = planner
+            self.writer = writer
+            self.batchStart = ProcessInfo.processInfo.systemUptime
+            self.buffer.reserveCapacity(FusionDownloadEngine.chunkFlushThreshold)
+        }
+
+        func handleHeaders(_ httpResp: HTTPURLResponse) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            let code = httpResp.statusCode
+            if [401, 403, 410, 412].contains(code) {
+                authStatus = code
+                return false
+            }
+            if code == 429 || code >= 500 {
+                httpError = DownloadEngineError("CDN 返回 HTTP \(code)", httpStatus: code)
+                return false
+            }
+            guard (200..<300).contains(code) else {
+                httpError = DownloadEngineError("下载分片失败 (HTTP \(code))", httpStatus: code)
+                return false
+            }
+            if supportsRanges && startOffset > 0 && code == 200 {
+                httpError = DownloadEngineError("服务端忽略了 Range 请求，返回 200", httpStatus: 200)
+                return false
+            }
+            return true
+        }
+
+        func handleData(_ data: Data) throws -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            buffer.append(data)
+            if buffer.count >= FusionDownloadEngine.chunkFlushThreshold {
+                try flushBufferLocked()
+                return !endReachedByPlanner
+            }
+            return true
+        }
+
+        func flushFinal() throws {
+            lock.lock()
+            defer { lock.unlock() }
+            try flushBufferLocked()
+        }
+
+        private func flushBufferLocked() throws {
+            guard !buffer.isEmpty else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            let dt = max(0.001, now - batchStart)
+            let bps = Double(buffer.count) / dt
+            batchStart = now
+
+            let (accepted, endReached) = planner.reportProgress(
+                chunkId: chunkId,
+                additionalBytes: Int64(buffer.count),
+                speedBps: bps
+            )
+            if accepted > 0 {
+                try writer.write(offset: writeOffset, data: buffer.prefix(Int(accepted)))
+                writeOffset += accepted
+                downloadedDelta += accepted
+            }
+            buffer.removeAll(keepingCapacity: true)
+            if endReached {
+                endReachedByPlanner = true
+            }
+        }
+    }
+
     private func workerLoop(
         taskId: String,
+        workerIndex: Int,
         planner: ChunkPlanner,
         writer: CoalescedFileWriter,
-        session: URLSession,
+        pool: [ChunkStreamClient],
         panLimit: Int,
         linkState: LinkBox,
         supportsRanges: Bool,
         onRefreshLink: (@Sendable (Int?) async throws -> DownloadLink?)?
     ) async throws {
+        let client = pool[workerIndex % pool.count]
+
         while true {
-            if await control.isStopped(taskId) || Task.isCancelled {
+            if control.isStopped(taskId) || Task.isCancelled {
                 throw CancellationError()
             }
             var chunk: ResumeChunkSnapshot
-            switch await planner.nextWorkOrder() {
+            switch planner.nextWorkOrder() {
             case .done:
                 return
             case .wait(let waitSec):
@@ -472,7 +545,7 @@ public final class FusionDownloadEngine: @unchecked Sendable {
                 let sliceNs: UInt64 = 200_000_000
                 var remainingNs = UInt64(sleepSec * 1_000_000_000)
                 while remainingNs > 0 {
-                    if await control.isStopped(taskId) || Task.isCancelled {
+                    if control.isStopped(taskId) || Task.isCancelled {
                         throw CancellationError()
                     }
                     let step = min(remainingNs, sliceNs)
@@ -487,23 +560,23 @@ public final class FusionDownloadEngine: @unchecked Sendable {
             var retries = 0
             var authRefreshes = 0
             while true {
-                if await control.isStopped(taskId) || Task.isCancelled {
-                    await planner.markChunkStopped(chunkId: chunk.id)
+                if control.isStopped(taskId) || Task.isCancelled {
+                    planner.markChunkStopped(chunkId: chunk.id)
                     throw CancellationError()
                 }
 
                 // Refresh local end in case work-stealing shrank this chunk
-                if let latestEnd = await planner.currentEnd(for: chunk.id) {
+                if let latestEnd = planner.currentEnd(for: chunk.id) {
                     chunk.end = latestEnd
                 }
                 if chunk.end >= 0 && chunk.currentOffset > chunk.end {
-                    await planner.markChunkStopped(chunkId: chunk.id)
+                    planner.markChunkStopped(chunkId: chunk.id)
                     break
                 }
 
                 let link = await linkState.current()
                 guard let url = URL(string: link.url) else {
-                    await planner.markChunkStopped(chunkId: chunk.id)
+                    planner.markChunkStopped(chunkId: chunk.id)
                     throw DownloadEngineError("无效的下载直链")
                 }
 
@@ -515,134 +588,71 @@ public final class FusionDownloadEngine: @unchecked Sendable {
                     req.setValue("bytes=\(chunk.currentOffset)-\(chunk.end)", forHTTPHeaderField: "Range")
                 }
 
-                enum AttemptResult {
-                    case completed
-                    case refreshAuth(Int)
-                }
+                let attempt = ChunkAttemptState(
+                    chunkId: chunk.id,
+                    startOffset: chunk.currentOffset,
+                    supportsRanges: supportsRanges,
+                    urlHost: url.host ?? "",
+                    planner: planner,
+                    writer: writer
+                )
 
                 var bytesReadThisAttempt: Int64 = 0
                 do {
-                    let result: AttemptResult = try await withConnectionPermit(panKind: link.panKind, limit: panLimit) {
-                        let (bytesStream, resp) = try await session.bytes(for: req)
-                        guard let httpResp = resp as? HTTPURLResponse else {
-                            throw DownloadEngineError("无效的 HTTP 下载响应")
-                        }
-
-                        if [401, 403, 410, 412].contains(httpResp.statusCode) {
-                            bytesStream.task.cancel()
-                            return .refreshAuth(httpResp.statusCode)
-                        }
-
-                        if httpResp.statusCode == 429 || httpResp.statusCode >= 500 {
-                            bytesStream.task.cancel()
-                            throw DownloadEngineError("CDN 返回 HTTP \(httpResp.statusCode)", httpStatus: httpResp.statusCode)
-                        }
-
-                        guard (200..<300).contains(httpResp.statusCode) else {
-                            bytesStream.task.cancel()
-                            throw DownloadEngineError("下载分片失败 (HTTP \(httpResp.statusCode))", httpStatus: httpResp.statusCode)
-                        }
-
-                        // If server ignored Range and returned 200 for a non-zero offset, fail fast rather than corrupting offset
-                        if supportsRanges && chunk.currentOffset > 0 && httpResp.statusCode == 200 {
-                            bytesStream.task.cancel()
-                            throw DownloadEngineError("服务端忽略了 Range 请求，返回 200", httpStatus: 200)
-                        }
-
-                        var buffer = Data()
-                        let flushThreshold = 128 * 1024
-                        buffer.reserveCapacity(flushThreshold)
-                        var writeOffset = chunk.currentOffset
-                        var batchStart = ProcessInfo.processInfo.systemUptime
-
-                        for try await byte in bytesStream {
-                            if await control.isStopped(taskId) || Task.isCancelled {
-                                if !buffer.isEmpty {
-                                    let (accepted, _) = await planner.reportProgress(chunkId: chunk.id, additionalBytes: Int64(buffer.count), speedBps: 0)
-                                    if accepted > 0 {
-                                        try await writer.write(offset: writeOffset, data: buffer.prefix(Int(accepted)))
-                                    }
-                                }
-                                bytesStream.task.cancel()
-                                await planner.markChunkStopped(chunkId: chunk.id)
-                                throw CancellationError()
-                            }
-
-                            buffer.append(byte)
-                            if buffer.count >= flushThreshold {
-                                await rateLimiter.consume(bytes: buffer.count)
-                                let now = ProcessInfo.processInfo.systemUptime
-                                let dt = max(0.001, now - batchStart)
-                                let bps = Double(buffer.count) / dt
-                                batchStart = now
-
-                                let (accepted, endReached) = await planner.reportProgress(
-                                    chunkId: chunk.id,
-                                    additionalBytes: Int64(buffer.count),
-                                    speedBps: bps
-                                )
-                                if accepted > 0 {
-                                    try await writer.write(offset: writeOffset, data: buffer.prefix(Int(accepted)))
-                                    writeOffset += accepted
-                                    chunk.downloaded += accepted
-                                    bytesReadThisAttempt += accepted
-                                    retries = 0
-                                }
-                                buffer.removeAll(keepingCapacity: true)
-                                if endReached {
-                                    bytesStream.task.cancel()
-                                    break
-                                }
-                            }
-                        }
-
-                        if !buffer.isEmpty {
-                            await rateLimiter.consume(bytes: buffer.count)
-                            let (accepted, _) = await planner.reportProgress(
-                                chunkId: chunk.id,
-                                additionalBytes: Int64(buffer.count),
-                                speedBps: 0
-                            )
-                            if accepted > 0 {
-                                try await writer.write(offset: writeOffset, data: buffer.prefix(Int(accepted)))
-                                chunk.downloaded += accepted
-                                bytesReadThisAttempt += accepted
-                                retries = 0
-                            }
-                            buffer.removeAll(keepingCapacity: true)
-                        }
-
-                        return .completed
+                    try await withConnectionPermit(panKind: link.panKind, limit: panLimit) {
+                        try await client.stream(
+                            request: req,
+                            taskId: taskId,
+                            control: control,
+                            rateLimiter: rateLimiter,
+                            onHeaders: { resp in attempt.handleHeaders(resp) },
+                            onData: { data in try attempt.handleData(data) }
+                        )
                     }
 
-                    switch result {
-                    case .completed:
-                        await planner.markChunkStopped(chunkId: chunk.id)
-                        break
-                    case .refreshAuth(let status):
+                    if let status = attempt.authStatus {
                         if authRefreshes < 2,
                            (await linkState.refresh(failedLink: link, httpStatus: status, using: onRefreshLink)) != nil {
                             authRefreshes += 1
                             continue
                         }
-                        let host = url.host ?? ""
-                        let suffix = host.isEmpty ? "" : " · \(host)"
-                        await planner.markChunkStopped(chunkId: chunk.id)
+                        let suffix = attempt.urlHost.isEmpty ? "" : " · \(attempt.urlHost)"
+                        planner.markChunkStopped(chunkId: chunk.id)
                         throw DownloadEngineError("直链鉴权失败 (HTTP \(status)\(suffix))", httpStatus: status)
                     }
+
+                    if let httpError = attempt.httpError {
+                        throw httpError
+                    }
+
+                    try attempt.flushFinal()
+                    bytesReadThisAttempt = attempt.downloadedDelta
+                    chunk.downloaded += bytesReadThisAttempt
+                    planner.markChunkStopped(chunkId: chunk.id)
                     break
                 } catch is CancellationError {
-                    await planner.markChunkStopped(chunkId: chunk.id)
+                    try? attempt.flushFinal()
+                    chunk.downloaded += attempt.downloadedDelta
+                    planner.markChunkStopped(chunkId: chunk.id)
                     throw CancellationError()
                 } catch {
+                    try? attempt.flushFinal()
+                    bytesReadThisAttempt = attempt.downloadedDelta
+                    chunk.downloaded += bytesReadThisAttempt
+
+                    if control.isStopped(taskId) || Task.isCancelled {
+                        planner.markChunkStopped(chunkId: chunk.id)
+                        throw CancellationError()
+                    }
+
                     if let de = error as? DownloadEngineError {
                         let status = de.httpStatus ?? 0
                         if status == 404 || (status == 200 && de.message.contains("忽略了 Range")) {
-                            await planner.markChunkStopped(chunkId: chunk.id)
+                            planner.markChunkStopped(chunkId: chunk.id)
                             throw de
                         }
                         if [401, 403, 410, 412].contains(status) {
-                            await planner.markChunkStopped(chunkId: chunk.id)
+                            planner.markChunkStopped(chunkId: chunk.id)
                             throw de
                         }
                     }
@@ -663,14 +673,14 @@ public final class FusionDownloadEngine: @unchecked Sendable {
                         let jitter = Double.random(in: 0.75...1.25)
                         let delayNs = UInt64(baseDelay * jitter * 1_000_000_000)
                         try await Task.sleep(nanoseconds: delayNs)
-                        if await control.isStopped(taskId) || Task.isCancelled {
-                            await planner.markChunkStopped(chunkId: chunk.id)
+                        if control.isStopped(taskId) || Task.isCancelled {
+                            planner.markChunkStopped(chunkId: chunk.id)
                             throw CancellationError()
                         }
                         continue
                     }
 
-                    let deferred = await planner.deferChunk(chunkId: chunk.id, cooldownSeconds: 5.0)
+                    let deferred = planner.deferChunk(chunkId: chunk.id, cooldownSeconds: 5.0)
                     if deferred {
                         break
                     }
@@ -685,15 +695,16 @@ public final class FusionDownloadEngine: @unchecked Sendable {
     private func preflightProbe(
         taskId: String,
         link: DownloadLink,
-        session: URLSession,
+        pool: [ChunkStreamClient],
         panLimit: Int,
         linkState: LinkBox,
         onRefreshLink: (@Sendable (Int?) async throws -> DownloadLink?)?
     ) async throws -> (totalBytes: Int64, supportsRanges: Bool, etag: String?) {
+        let probeClient = pool[0]
         var current = link
         var didAuthRefresh = false
         for attempt in 1...5 {
-            if await control.isStopped(taskId) || Task.isCancelled {
+            if control.isStopped(taskId) || Task.isCancelled {
                 throw CancellationError()
             }
             guard let url = URL(string: current.url) else {
@@ -709,10 +720,7 @@ public final class FusionDownloadEngine: @unchecked Sendable {
             let httpResp: HTTPURLResponse?
             do {
                 httpResp = try await withConnectionPermit(panKind: current.panKind, limit: panLimit) {
-                    let (bytesStream, resp) = try await session.bytes(for: req)
-                    // Cancel stream immediately after headers arrive
-                    bytesStream.task.cancel()
-                    return resp as? HTTPURLResponse
+                    try await probeClient.probe(request: req, taskId: taskId, control: control)
                 }
             } catch is CancellationError {
                 throw CancellationError()
@@ -767,7 +775,6 @@ public final class FusionDownloadEngine: @unchecked Sendable {
 
             let etag = httpResp.value(forHTTPHeaderField: "ETag")
             if httpResp.statusCode == 206 {
-                // Content-Range: bytes 0-0/12345
                 if let cr = httpResp.value(forHTTPHeaderField: "Content-Range"),
                    let slash = cr.lastIndex(of: "/"),
                    let total = Int64(cr[cr.index(after: slash)...].trimmingCharacters(in: .whitespaces)) {
@@ -823,7 +830,7 @@ public final class FusionDownloadEngine: @unchecked Sendable {
         defer { try? handle.close() }
         var hasher = H()
         while true {
-            let chunk = try handle.read(upToCount: 1024 * 1024) ?? Data()
+            let chunk = try handle.read(upToCount: 4 * 1024 * 1024) ?? Data()
             if chunk.isEmpty { break }
             update(&hasher, chunk)
         }
@@ -853,6 +860,449 @@ public final class FusionDownloadEngine: @unchecked Sendable {
             if !fm.fileExists(atPath: candidate.path) { return candidate }
         }
         return url
+    }
+}
+
+// MARK: - TaskControlRegistry (Lock-Based, Instant Cancel)
+
+private final class TaskControlRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pausedTasks: Set<String> = []
+    private var canceledTasks: Set<String> = []
+    private var activeURLTasks: [String: [Int: URLSessionTask]] = [:]
+
+    func markPaused(_ id: String) {
+        lock.lock()
+        pausedTasks.insert(id)
+        let toCancel = Array(activeURLTasks[id]?.values ?? [:].values)
+        lock.unlock()
+        for t in toCancel { t.cancel() }
+    }
+
+    func markCanceled(_ id: String) {
+        lock.lock()
+        canceledTasks.insert(id)
+        let toCancel = Array(activeURLTasks[id]?.values ?? [:].values)
+        lock.unlock()
+        for t in toCancel { t.cancel() }
+    }
+
+    func clear(_ id: String) {
+        lock.lock()
+        pausedTasks.remove(id)
+        canceledTasks.remove(id)
+        activeURLTasks.removeValue(forKey: id)
+        lock.unlock()
+    }
+
+    func isPaused(_ id: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return pausedTasks.contains(id)
+    }
+
+    func isCanceled(_ id: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return canceledTasks.contains(id)
+    }
+
+    func isStopped(_ id: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return pausedTasks.contains(id) || canceledTasks.contains(id)
+    }
+
+    func registerTask(_ task: URLSessionTask, for taskId: String) -> Bool {
+        lock.lock()
+        if pausedTasks.contains(taskId) || canceledTasks.contains(taskId) {
+            lock.unlock()
+            return false
+        }
+        activeURLTasks[taskId, default: [:]][task.taskIdentifier] = task
+        lock.unlock()
+        return true
+    }
+
+    func unregisterTask(identifier: Int, for taskId: String) {
+        lock.lock()
+        activeURLTasks[taskId]?.removeValue(forKey: identifier)
+        if activeURLTasks[taskId]?.isEmpty == true {
+            activeURLTasks.removeValue(forKey: taskId)
+        }
+        lock.unlock()
+    }
+}
+
+// MARK: - Pooled Bulk URLSessionDataDelegate Client
+
+private final class ChunkStreamClient: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private static let preservedHeaders = ["User-Agent", "Referer", "Origin", "Accept", "Range"]
+    private static let knownCloudDomains = ["quark.cn", "uc.cn", "alipan.com", "aliyundrive.com", "xunlei.com"]
+
+    private final class TaskStreamHandler: @unchecked Sendable {
+        let lock = NSLock()
+        let taskId: String
+        let control: TaskControlRegistry
+        let rateLimiter: GlobalRateLimiter
+        let onHeaders: @Sendable (HTTPURLResponse) -> Bool
+        let onData: @Sendable (Data) throws -> Bool
+        var continuation: CheckedContinuation<Void, Error>?
+        var finished = false
+        var stoppedByCaller = false
+        var recordedError: Error?
+        var suspendCount = 0
+
+        init(
+            taskId: String,
+            control: TaskControlRegistry,
+            rateLimiter: GlobalRateLimiter,
+            onHeaders: @escaping @Sendable (HTTPURLResponse) -> Bool,
+            onData: @escaping @Sendable (Data) throws -> Bool
+        ) {
+            self.taskId = taskId
+            self.control = control
+            self.rateLimiter = rateLimiter
+            self.onHeaders = onHeaders
+            self.onData = onData
+        }
+
+        func markStoppedByCaller(error: Error? = nil) {
+            lock.lock()
+            stoppedByCaller = true
+            if let error, recordedError == nil {
+                recordedError = error
+            }
+            lock.unlock()
+        }
+
+        func isStoppedOrFinished() -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            return finished || stoppedByCaller
+        }
+
+        func suspendIfActive(_ task: URLSessionTask) {
+            lock.lock()
+            if finished || stoppedByCaller {
+                lock.unlock()
+                return
+            }
+            suspendCount += 1
+            lock.unlock()
+            task.suspend()
+        }
+
+        func resumeIfActive(_ task: URLSessionTask) {
+            lock.lock()
+            if suspendCount > 0 { suspendCount -= 1 }
+            if finished || stoppedByCaller {
+                lock.unlock()
+                return
+            }
+            lock.unlock()
+            task.resume()
+        }
+
+        func complete(error: Error?) {
+            lock.lock()
+            guard !finished else {
+                lock.unlock()
+                return
+            }
+            finished = true
+            let cont = continuation
+            continuation = nil
+            let errToThrow: Error?
+            if let recordedError {
+                errToThrow = recordedError
+            } else if stoppedByCaller {
+                errToThrow = nil
+            } else if control.isStopped(taskId) {
+                errToThrow = CancellationError()
+            } else if let urlErr = error as? URLError, urlErr.code == .cancelled {
+                errToThrow = CancellationError()
+            } else {
+                errToThrow = error
+            }
+            lock.unlock()
+
+            if let errToThrow {
+                cont?.resume(throwing: errToThrow)
+            } else {
+                cont?.resume()
+            }
+        }
+    }
+
+    private final class ProbeHandler: @unchecked Sendable {
+        let lock = NSLock()
+        let taskId: String
+        let control: TaskControlRegistry
+        var continuation: CheckedContinuation<HTTPURLResponse?, Error>?
+        var finished = false
+
+        init(taskId: String, control: TaskControlRegistry) {
+            self.taskId = taskId
+            self.control = control
+        }
+
+        func finish(response: HTTPURLResponse?, error: Error?) {
+            lock.lock()
+            guard !finished else {
+                lock.unlock()
+                return
+            }
+            finished = true
+            let cont = continuation
+            continuation = nil
+            lock.unlock()
+
+            if let error {
+                cont?.resume(throwing: error)
+            } else {
+                cont?.resume(returning: response)
+            }
+        }
+    }
+
+    private let handlersLock = NSLock()
+    private var streamHandlers: [Int: TaskStreamHandler] = [:]
+    private var probeHandlers: [Int: ProbeHandler] = [:]
+    private var session: URLSession!
+
+    init(followSystemProxy: Bool, index: Int) {
+        super.init()
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieStorage = nil
+        cfg.urlCache = nil
+        cfg.httpMaximumConnectionsPerHost = 128
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 3600 * 6
+        if !followSystemProxy {
+            cfg.connectionProxyDictionary = [:]
+        }
+        // Serial delegateQueue per URLSession guarantees strict in-order byte delivery.
+        let queue = OperationQueue()
+        queue.name = "com.gezi.dl.\(followSystemProxy ? "proxy" : "direct").\(index)"
+        queue.maxConcurrentOperationCount = 1
+        queue.qualityOfService = .userInitiated
+        self.session = URLSession(configuration: cfg, delegate: self, delegateQueue: queue)
+    }
+
+    func probe(request: URLRequest, taskId: String, control: TaskControlRegistry) async throws -> HTTPURLResponse? {
+        if control.isStopped(taskId) || Task.isCancelled {
+            throw CancellationError()
+        }
+        let dataTask = session.dataTask(with: request)
+        let handler = ProbeHandler(taskId: taskId, control: control)
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<HTTPURLResponse?, Error>) in
+                handler.lock.lock()
+                handler.continuation = cont
+                handler.lock.unlock()
+
+                handlersLock.lock()
+                probeHandlers[dataTask.taskIdentifier] = handler
+                handlersLock.unlock()
+
+                guard control.registerTask(dataTask, for: taskId), !Task.isCancelled else {
+                    handlersLock.lock()
+                    probeHandlers.removeValue(forKey: dataTask.taskIdentifier)
+                    handlersLock.unlock()
+                    control.unregisterTask(identifier: dataTask.taskIdentifier, for: taskId)
+                    dataTask.cancel()
+                    handler.finish(response: nil, error: CancellationError())
+                    return
+                }
+                dataTask.resume()
+            }
+        } onCancel: {
+            dataTask.cancel()
+        }
+    }
+
+    func stream(
+        request: URLRequest,
+        taskId: String,
+        control: TaskControlRegistry,
+        rateLimiter: GlobalRateLimiter,
+        onHeaders: @escaping @Sendable (HTTPURLResponse) -> Bool,
+        onData: @escaping @Sendable (Data) throws -> Bool
+    ) async throws {
+        if control.isStopped(taskId) || Task.isCancelled {
+            throw CancellationError()
+        }
+        let dataTask = session.dataTask(with: request)
+        let handler = TaskStreamHandler(
+            taskId: taskId,
+            control: control,
+            rateLimiter: rateLimiter,
+            onHeaders: onHeaders,
+            onData: onData
+        )
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                handler.lock.lock()
+                handler.continuation = cont
+                handler.lock.unlock()
+
+                handlersLock.lock()
+                streamHandlers[dataTask.taskIdentifier] = handler
+                handlersLock.unlock()
+
+                guard control.registerTask(dataTask, for: taskId), !Task.isCancelled else {
+                    handlersLock.lock()
+                    streamHandlers.removeValue(forKey: dataTask.taskIdentifier)
+                    handlersLock.unlock()
+                    control.unregisterTask(identifier: dataTask.taskIdentifier, for: taskId)
+                    dataTask.cancel()
+                    handler.complete(error: CancellationError())
+                    return
+                }
+                dataTask.resume()
+            }
+        } onCancel: {
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        let tid = dataTask.taskIdentifier
+        handlersLock.lock()
+        let probe = probeHandlers.removeValue(forKey: tid)
+        let stream = streamHandlers[tid]
+        handlersLock.unlock()
+
+        if let probe {
+            probe.control.unregisterTask(identifier: tid, for: probe.taskId)
+            completionHandler(.cancel)
+            probe.finish(response: response as? HTTPURLResponse, error: nil)
+            return
+        }
+
+        guard let stream else {
+            completionHandler(.cancel)
+            return
+        }
+
+        if stream.isStoppedOrFinished() || stream.control.isStopped(stream.taskId) {
+            stream.markStoppedByCaller(error: stream.control.isStopped(stream.taskId) ? CancellationError() : nil)
+            completionHandler(.cancel)
+            return
+        }
+
+        if let httpResp = response as? HTTPURLResponse {
+            if !stream.onHeaders(httpResp) {
+                stream.markStoppedByCaller()
+                completionHandler(.cancel)
+                return
+            }
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let tid = dataTask.taskIdentifier
+        handlersLock.lock()
+        let stream = streamHandlers[tid]
+        handlersLock.unlock()
+        guard let stream, !data.isEmpty else { return }
+
+        if stream.isStoppedOrFinished() || stream.control.isStopped(stream.taskId) {
+            stream.markStoppedByCaller(error: stream.control.isStopped(stream.taskId) ? CancellationError() : nil)
+            dataTask.cancel()
+            return
+        }
+
+        do {
+            let keepGoing = try stream.onData(data)
+            if !keepGoing {
+                stream.markStoppedByCaller()
+                dataTask.cancel()
+                return
+            }
+        } catch {
+            stream.markStoppedByCaller(error: error)
+            dataTask.cancel()
+            return
+        }
+
+        if stream.rateLimiter.isRateLimited {
+            let byteCount = data.count
+            let limiter = stream.rateLimiter
+            stream.suspendIfActive(dataTask)
+            Task {
+                await limiter.consume(bytes: byteCount)
+                stream.resumeIfActive(dataTask)
+            }
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let tid = task.taskIdentifier
+        handlersLock.lock()
+        let probe = probeHandlers.removeValue(forKey: tid)
+        let stream = streamHandlers.removeValue(forKey: tid)
+        handlersLock.unlock()
+
+        if let probe {
+            probe.control.unregisterTask(identifier: tid, for: probe.taskId)
+            if let urlErr = error as? URLError, urlErr.code == .cancelled {
+                probe.finish(response: nil, error: CancellationError())
+            } else {
+                probe.finish(response: nil, error: error)
+            }
+            return
+        }
+
+        if let stream {
+            stream.control.unregisterTask(identifier: tid, for: stream.taskId)
+            stream.complete(error: error)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        var redirected = request
+        if let original = task.originalRequest {
+            for header in Self.preservedHeaders {
+                if redirected.value(forHTTPHeaderField: header) == nil,
+                   let value = original.value(forHTTPHeaderField: header), !value.isEmpty {
+                    redirected.setValue(value, forHTTPHeaderField: header)
+                }
+            }
+            if let origCookie = original.value(forHTTPHeaderField: "Cookie"), !origCookie.isEmpty,
+               let origHost = (response.url ?? original.url)?.host?.lowercased(),
+               let newHost = redirected.url?.host?.lowercased(),
+               Self.shouldForwardCookie(from: origHost, to: newHost) {
+                redirected.setValue(origCookie, forHTTPHeaderField: "Cookie")
+            } else if let origHost = (response.url ?? original.url)?.host?.lowercased(),
+                      let newHost = redirected.url?.host?.lowercased(),
+                      !Self.shouldForwardCookie(from: origHost, to: newHost) {
+                redirected.setValue(nil, forHTTPHeaderField: "Cookie")
+            }
+        }
+        completionHandler(redirected)
+    }
+
+    private static func shouldForwardCookie(from origHost: String, to newHost: String) -> Bool {
+        if origHost == newHost { return true }
+        for domain in knownCloudDomains {
+            let origMatches = origHost == domain || origHost.hasSuffix(".\(domain)")
+            let newMatches = newHost == domain || newHost.hasSuffix(".\(domain)")
+            if origMatches && newMatches { return true }
+        }
+        return false
     }
 }
 
@@ -962,50 +1412,6 @@ private actor LinkBox {
             return result
         }
         return nil
-    }
-}
-
-private final class RedirectPreservingDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    private static let preservedHeaders = ["User-Agent", "Referer", "Origin", "Accept", "Range"]
-    private static let knownCloudDomains = ["quark.cn", "uc.cn", "alipan.com", "aliyundrive.com", "xunlei.com"]
-
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        var redirected = request
-        if let original = task.originalRequest {
-            for header in Self.preservedHeaders {
-                if redirected.value(forHTTPHeaderField: header) == nil,
-                   let value = original.value(forHTTPHeaderField: header), !value.isEmpty {
-                    redirected.setValue(value, forHTTPHeaderField: header)
-                }
-            }
-            if let origCookie = original.value(forHTTPHeaderField: "Cookie"), !origCookie.isEmpty,
-               let origHost = (response.url ?? original.url)?.host?.lowercased(),
-               let newHost = redirected.url?.host?.lowercased(),
-               Self.shouldForwardCookie(from: origHost, to: newHost) {
-                redirected.setValue(origCookie, forHTTPHeaderField: "Cookie")
-            } else if let origHost = (response.url ?? original.url)?.host?.lowercased(),
-                      let newHost = redirected.url?.host?.lowercased(),
-                      !Self.shouldForwardCookie(from: origHost, to: newHost) {
-                redirected.setValue(nil, forHTTPHeaderField: "Cookie")
-            }
-        }
-        completionHandler(redirected)
-    }
-
-    private static func shouldForwardCookie(from origHost: String, to newHost: String) -> Bool {
-        if origHost == newHost { return true }
-        for domain in knownCloudDomains {
-            let origMatches = origHost == domain || origHost.hasSuffix(".\(domain)")
-            let newMatches = newHost == domain || newHost.hasSuffix(".\(domain)")
-            if origMatches && newMatches { return true }
-        }
-        return false
     }
 }
 

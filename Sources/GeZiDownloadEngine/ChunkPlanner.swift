@@ -14,7 +14,8 @@ public enum ChunkWorkOrder: Sendable {
     case done
 }
 
-public actor ChunkPlanner {
+public final class ChunkPlanner: @unchecked Sendable {
+    private let lock = NSLock()
     private var chunks: [ResumeChunkSnapshot]
     private var activeIds: Set<Int> = []
     private var laneSpeeds: [Int: Double] = [:]
@@ -22,7 +23,7 @@ public actor ChunkPlanner {
     private var consecutiveNoProgressFails: [Int: Int] = [:]
     private var nextChunkId: Int
     private let totalBytes: Int64
-    private let minStealSplitBytes: Int64 = 2 * 1024 * 1024
+    private let minStealSplitBytes: Int64 = 512 * 1024
     private let maxNoProgressRoundsPerChunk: Int
 
     public init(
@@ -78,6 +79,9 @@ public actor ChunkPlanner {
     }
 
     public func nextWorkOrder(now: Date = Date()) -> ChunkWorkOrder {
+        lock.lock()
+        defer { lock.unlock() }
+
         // 1. Pick first unstarted or incomplete non-active chunk that is not cooling down
         if let idx = chunks.firstIndex(where: {
             !$0.isCompleted
@@ -141,6 +145,8 @@ public actor ChunkPlanner {
     }
 
     public func deferChunk(chunkId: Int, cooldownSeconds: TimeInterval, now: Date = Date()) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
         activeIds.remove(chunkId)
         laneSpeeds[chunkId] = 0
         let nextFails = (consecutiveNoProgressFails[chunkId] ?? 0) + 1
@@ -154,6 +160,8 @@ public actor ChunkPlanner {
     }
 
     public func reportProgress(chunkId: Int, additionalBytes: Int64, speedBps: Double) -> (acceptedBytes: Int64, chunkEndReached: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
         guard let idx = chunks.firstIndex(where: { $0.id == chunkId }) else {
             return (0, true)
         }
@@ -169,6 +177,8 @@ public actor ChunkPlanner {
     }
 
     public func markChunkStopped(chunkId: Int) {
+        lock.lock()
+        defer { lock.unlock() }
         activeIds.remove(chunkId)
         laneSpeeds[chunkId] = 0
         if let c = chunks.first(where: { $0.id == chunkId }), c.isCompleted {
@@ -178,10 +188,14 @@ public actor ChunkPlanner {
     }
 
     public func currentEnd(for chunkId: Int) -> Int64? {
-        chunks.first(where: { $0.id == chunkId })?.end
+        lock.lock()
+        defer { lock.unlock() }
+        return chunks.first(where: { $0.id == chunkId })?.end
     }
 
     public func isAllCompleted() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
         if totalBytes <= 0 {
             return chunks.allSatisfy { $0.downloaded > 0 && !activeIds.contains($0.id) }
         }
@@ -189,15 +203,21 @@ public actor ChunkPlanner {
     }
 
     public func snapshotChunks() -> [ResumeChunkSnapshot] {
-        chunks
+        lock.lock()
+        defer { lock.unlock() }
+        return chunks
     }
 
     public func totalDownloadedBytes() -> Int64 {
-        chunks.reduce(0) { $0 + $1.downloaded }
+        lock.lock()
+        defer { lock.unlock() }
+        return chunks.reduce(0) { $0 + $1.downloaded }
     }
 
     public func laneTelemetries(limit: Int = 32) -> [LaneTelemetry] {
-        chunks.prefix(limit).map { c in
+        lock.lock()
+        defer { lock.unlock() }
+        return chunks.prefix(limit).map { c in
             let len = max(1, c.end - c.start + 1)
             let prog = c.end < 0 ? 0.5 : min(1.0, Double(c.downloaded) / Double(len))
             return LaneTelemetry(
