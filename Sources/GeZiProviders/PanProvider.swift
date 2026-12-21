@@ -419,12 +419,20 @@ public struct XunleiCaptchaFetchRequest: Sendable {
     public let accessToken: String
     public let refreshToken: String
     public let userId: String
+    public let preferFreshTokens: Bool
 
-    public init(clientId: String, accessToken: String, refreshToken: String = "", userId: String = "") {
+    public init(
+        clientId: String,
+        accessToken: String,
+        refreshToken: String = "",
+        userId: String = "",
+        preferFreshTokens: Bool = false
+    ) {
         self.clientId = clientId
         self.accessToken = accessToken
         self.refreshToken = refreshToken
         self.userId = userId
+        self.preferFreshTokens = preferFreshTokens
     }
 }
 
@@ -432,11 +440,21 @@ public struct XunleiWebCaptchaResult: Sendable, Equatable {
     public let captchaToken: String
     public let primaryDeviceId: String?
     public let altDeviceId: String?
+    public let accessToken: String?
+    public let refreshToken: String?
 
-    public init(captchaToken: String, primaryDeviceId: String? = nil, altDeviceId: String? = nil) {
+    public init(
+        captchaToken: String,
+        primaryDeviceId: String? = nil,
+        altDeviceId: String? = nil,
+        accessToken: String? = nil,
+        refreshToken: String? = nil
+    ) {
         self.captchaToken = captchaToken
         self.primaryDeviceId = primaryDeviceId
         self.altDeviceId = altDeviceId
+        self.accessToken = accessToken
+        self.refreshToken = refreshToken
     }
 }
 

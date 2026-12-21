@@ -100,10 +100,48 @@ final class XunleiProtocolTests: XCTestCase {
                     self._send_json(200, {"id": "file-app-1", "name": "app.zip", "web_content_link": "https://cdn.xunlei.com/app.zip"})
                     return
 
+                if parsed.path == "/drive/v1/files/file-auth-recover":
+                    auth = self.headers.get("Authorization", "")
+                    if "expired-token" in auth or not auth.startswith("Bearer "):
+                        self._send_json(401, {"error": "unauthenticated", "error_description": "token expired"})
+                        return
+                    if "recovered-token" in auth:
+                        self._send_json(200, {"id": "file-auth-recover", "name": "recover.zip", "web_content_link": "https://cdn.xunlei.com/recover.zip"})
+                        return
+                    self._send_json(401, {"error": "unauthenticated"})
+                    return
+
+                if parsed.path == "/drive/v1/share":
+                    auth = self.headers.get("Authorization", "")
+                    if "expired-token" in auth:
+                        self._send_json(401, {"error": "unauthenticated", "error_description": "token expired"})
+                        return
+                    if cap != "web-cap-anon":
+                        self._send_json(400, {"error": "captcha_required", "error_description": "captcha token is empty"})
+                        return
+                    self._send_json(200, {
+                        "share_status": "OK",
+                        "title": "Demo Share",
+                        "pass_code_token": "pct-1",
+                        "files": [{"id": "sfile-1", "name": "shared.zip", "size": "2048", "kind": "drive#file"}]
+                    })
+                    return
+
                 self._send_json(404, {"error": "not_found"})
 
             def do_POST(self):
                 parsed = urllib.parse.urlparse(self.path)
+                if parsed.path == "/v1/auth/token":
+                    body = self._read_json()
+                    rt = body.get("refresh_token", "")
+                    if rt == "stale-rt":
+                        self._send_json(400, {"error": "invalid_grant", "error_description": "refresh token expired"})
+                        return
+                    if rt == "rotated-rt":
+                        self._send_json(200, {"access_token": "recovered-token", "refresh_token": "new-rt"})
+                        return
+                    self._send_json(400, {"error": "invalid_grant", "error_description": "unknown refresh token"})
+                    return
                 if parsed.path == "/v1/shield/captcha/init":
                     body = self._read_json()
                     dev = body.get("device_id", "")
@@ -263,5 +301,75 @@ final class XunleiProtocolTests: XCTestCase {
         let res = try await provider.resolveDownloadLinks(files: [entry], shareSession: nil, account: acc, noSave: true, saveFolderName: "GeZi")
 
         XCTAssertEqual(res.links.first?.url, "https://cdn.xunlei.com/app.zip")
+    }
+
+    func testWebToken401RecoversRotatedTokensFromCaptchaRefresher() async throws {
+        let port = try startMockXunleiServer()
+        let provider = XunleiProvider(
+            apiBase: "http://127.0.0.1:\(port)",
+            authBase: "http://127.0.0.1:\(port)"
+        )
+        let cbBox = XunleiCallbackBox()
+        provider.setCredentialUpdateHandler { kind, key, cred, _ in
+            Task { await cbBox.record(kind, key, cred) }
+        }
+        let recoveredJwt = makeFakeJWT(aud: XunleiConstants.webClientId) + ".recovered-token"
+        provider.setCaptchaRefresher { req in
+            XCTAssertTrue(req.preferFreshTokens)
+            return XunleiWebCaptchaResult(
+                captchaToken: "web-cap-fresh",
+                primaryDeviceId: "wdi10.recovered",
+                altDeviceId: nil,
+                accessToken: recoveredJwt,
+                refreshToken: "new-rt-from-web"
+            )
+        }
+
+        let expiredJwt = makeFakeJWT(aud: XunleiConstants.webClientId) + ".expired-token"
+        let acc = PanAccount(
+            id: "xl-recover-1",
+            panKind: .xunlei,
+            credential: XunleiProvider.encodeCredential(accessToken: expiredJwt, refreshToken: "stale-rt", deviceId: "wdi10.old")
+        )
+        let entry = PanFileEntry(fid: "file-auth-recover", name: "recover.zip", size: 100)
+        let res = try await provider.resolveDownloadLinks(files: [entry], shareSession: nil, account: acc, noSave: true, saveFolderName: "GeZi")
+
+        XCTAssertEqual(res.links.first?.url, "https://cdn.xunlei.com/recover.zip")
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let latest = await cbBox.latest()
+        let parsed = XunleiProvider.parseCredential(latest?.2 ?? "")
+        XCTAssertEqual(parsed.accessToken, recoveredJwt)
+        XCTAssertEqual(parsed.refreshToken, "new-rt-from-web")
+        XCTAssertEqual(parsed.deviceId, "wdi10.recovered")
+    }
+
+    func testShareParseFallsBackToAnonymousWhenRefreshFails400() async throws {
+        let port = try startMockXunleiServer()
+        let provider = XunleiProvider(
+            apiBase: "http://127.0.0.1:\(port)",
+            authBase: "http://127.0.0.1:\(port)"
+        )
+        provider.setCaptchaRefresher { _ in
+            XunleiWebCaptchaResult(
+                captchaToken: "web-cap-anon",
+                primaryDeviceId: "wdi10.anon",
+                altDeviceId: nil
+            )
+        }
+
+        let expiredJwt = makeFakeJWT(aud: XunleiConstants.webClientId) + ".expired-token"
+        let acc = PanAccount(
+            id: "xl-anon-fallback",
+            panKind: .xunlei,
+            credential: XunleiProvider.encodeCredential(accessToken: expiredJwt, refreshToken: "stale-rt", deviceId: "wdi10.old")
+        )
+        let ref = PanShareRef(kind: .xunlei, shareId: "VP8PEPNvVnyUgHPq5Lk6W02sA1", passcode: "tkk2", rawUrl: "https://pan.xunlei.com/s/VP8PEPNvVnyUgHPq5Lk6W02sA1?pwd=tkk2")
+        let session = try await provider.parseShare(ref, account: acc)
+        XCTAssertEqual(session.title, "Demo Share")
+        XCTAssertEqual(session.stoken, "pct-1")
+
+        let files = try await provider.listShareFiles(session: session, parentFid: "", account: acc)
+        XCTAssertEqual(files.count, 1)
+        XCTAssertEqual(files.first?.name, "shared.zip")
     }
 }

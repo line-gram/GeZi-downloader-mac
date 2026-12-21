@@ -44,6 +44,7 @@ public struct DownloadJobRequest: Sendable {
     public let strictHashVerify: Bool
     public let followSystemProxy: Bool
     public let existingResume: ResumeSnapshot?
+    public let panConnectionLimit: Int
 
     public init(
         taskId: String,
@@ -56,7 +57,8 @@ public struct DownloadJobRequest: Sendable {
         isHdd: Bool = false,
         strictHashVerify: Bool = false,
         followSystemProxy: Bool = true,
-        existingResume: ResumeSnapshot? = nil
+        existingResume: ResumeSnapshot? = nil,
+        panConnectionLimit: Int = 0
     ) {
         self.taskId = taskId
         self.link = link
@@ -69,6 +71,7 @@ public struct DownloadJobRequest: Sendable {
         self.strictHashVerify = strictHashVerify
         self.followSystemProxy = followSystemProxy
         self.existingResume = existingResume
+        self.panConnectionLimit = panConnectionLimit
     }
 }
 
@@ -94,6 +97,23 @@ public final class FusionDownloadEngine: @unchecked Sendable {
     }
 
     private let control = ControlState()
+    private let connectionPool = PanConnectionPool()
+
+    private func withConnectionPermit<T: Sendable>(
+        panKind: PanKind,
+        limit: Int,
+        operation: () async throws -> T
+    ) async throws -> T {
+        try await connectionPool.acquire(panKind: panKind, limit: limit)
+        do {
+            let value = try await operation()
+            await connectionPool.release(panKind: panKind)
+            return value
+        } catch {
+            await connectionPool.release(panKind: panKind)
+            throw error
+        }
+    }
 
     public var rateLimiter: GlobalRateLimiter { rateLimiterRef }
 
@@ -143,9 +163,12 @@ public final class FusionDownloadEngine: @unchecked Sendable {
         let partURL = URL(fileURLWithPath: destURL.path + ".gezi.part")
         let resumeURL = URL(fileURLWithPath: destURL.path + ".gezi.resume")
 
+        let panLimit = max(1, job.panConnectionLimit > 0 ? job.panConnectionLimit : PanConnBudget.recommendedDefault(for: job.link.panKind))
+        let effectiveResume = job.existingResume ?? ResumeStore.load(from: resumeURL)
+
         var initialLink = job.link
         // Only fall back to resume snapshot URL/headers if caller did not provide a fresh URL.
-        if initialLink.url.isEmpty, let existing = job.existingResume, !existing.url.isEmpty {
+        if initialLink.url.isEmpty, let existing = effectiveResume, !existing.url.isEmpty {
             initialLink.url = existing.url
             if !existing.headers.isEmpty {
                 initialLink.headers = existing.headers
@@ -155,14 +178,16 @@ public final class FusionDownloadEngine: @unchecked Sendable {
 
         // Preflight probe
         let probe = try await preflightProbe(
+            taskId: job.taskId,
             link: initialLink,
             session: activeSession,
+            panLimit: panLimit,
             linkState: linkState,
             onRefreshLink: onRefreshLink
         )
 
         let currentLink = await linkState.current()
-        let totalBytes = max(probe.totalBytes, max(currentLink.size, job.existingResume?.totalBytes ?? 0))
+        let totalBytes = max(probe.totalBytes, max(currentLink.size, effectiveResume?.totalBytes ?? 0))
         let supportsRanges = probe.supportsRanges && totalBytes > 0
 
         // Disk space check
@@ -175,7 +200,7 @@ public final class FusionDownloadEngine: @unchecked Sendable {
         }
 
         let targetConnections = supportsRanges
-            ? DownloadSizing.recommendedConnections(for: totalBytes, maxAllowed: job.connections)
+            ? DownloadSizing.recommendedConnections(for: totalBytes, maxAllowed: min(job.connections, panLimit))
             : 1
 
         let ext = (destURL.pathExtension).lowercased()
@@ -183,7 +208,8 @@ public final class FusionDownloadEngine: @unchecked Sendable {
 
         // Check existing resume validity
         var resumeChunks: [ResumeChunkSnapshot]? = nil
-        if let existing = job.existingResume,
+        if let existing = effectiveResume,
+           !existing.chunks.isEmpty,
            FileManager.default.fileExists(atPath: partURL.path),
            existing.totalBytes == totalBytes || totalBytes == 0 {
             resumeChunks = existing.chunks
@@ -198,6 +224,21 @@ public final class FusionDownloadEngine: @unchecked Sendable {
         )
 
         let writer = try CoalescedFileWriter(filePath: partURL.path, expectedSize: totalBytes)
+
+        let initialDownloaded = await planner.totalDownloadedBytes()
+        if initialDownloaded > 0 {
+            onProgress(DownloadTaskProgress(
+                taskId: job.taskId,
+                downloadedBytes: initialDownloaded,
+                totalBytes: totalBytes,
+                speedBytesPerSec: 0,
+                etaSeconds: nil,
+                activeConnections: 0,
+                lanes: await planner.laneTelemetries(limit: 24),
+                partFilePath: partURL.path,
+                resumeFilePath: resumeURL.path
+            ))
+        }
 
         // Telemetry & Snapshot loop
         let stopTelemetry = ManagedBool(false)
@@ -261,8 +302,10 @@ public final class FusionDownloadEngine: @unchecked Sendable {
                     )
                     // Honest flush before saving snapshot
                     try? await writer.flushAndSync()
-                    try? ResumeStore.save(snap, to: resumeURL)
-                    lastSnapshotBytes = curBytes
+                    if !stopTelemetry.get(), !Task.isCancelled, !(await control.isCanceled(job.taskId)) {
+                        try? ResumeStore.save(snap, to: resumeURL)
+                        lastSnapshotBytes = curBytes
+                    }
                 }
             }
         }
@@ -280,6 +323,7 @@ public final class FusionDownloadEngine: @unchecked Sendable {
                             planner: planner,
                             writer: writer,
                             session: activeSession,
+                            panLimit: panLimit,
                             linkState: linkState,
                             supportsRanges: supportsRanges,
                             onRefreshLink: onRefreshLink
@@ -291,6 +335,7 @@ public final class FusionDownloadEngine: @unchecked Sendable {
         } catch {
             stopTelemetry.set(true)
             telemetryTask.cancel()
+            _ = await telemetryTask.value
 
             if await control.isCanceled(job.taskId) {
                 try? await writer.close()
@@ -353,6 +398,7 @@ public final class FusionDownloadEngine: @unchecked Sendable {
 
         stopTelemetry.set(true)
         telemetryTask.cancel()
+        _ = await telemetryTask.value
 
         // Check pause/cancel that raced right at completion
         if await control.isCanceled(job.taskId) {
@@ -408,6 +454,7 @@ public final class FusionDownloadEngine: @unchecked Sendable {
         planner: ChunkPlanner,
         writer: CoalescedFileWriter,
         session: URLSession,
+        panLimit: Int,
         linkState: LinkBox,
         supportsRanges: Bool,
         onRefreshLink: (@Sendable (Int?) async throws -> DownloadLink?)?
@@ -416,11 +463,29 @@ public final class FusionDownloadEngine: @unchecked Sendable {
             if await control.isStopped(taskId) || Task.isCancelled {
                 throw CancellationError()
             }
-            guard var chunk = await planner.nextWorkChunk() else {
+            var chunk: ResumeChunkSnapshot
+            switch await planner.nextWorkOrder() {
+            case .done:
                 return
+            case .wait(let waitSec):
+                let sleepSec = min(max(0.1, waitSec), 5.0)
+                let sliceNs: UInt64 = 200_000_000
+                var remainingNs = UInt64(sleepSec * 1_000_000_000)
+                while remainingNs > 0 {
+                    if await control.isStopped(taskId) || Task.isCancelled {
+                        throw CancellationError()
+                    }
+                    let step = min(remainingNs, sliceNs)
+                    try await Task.sleep(nanoseconds: step)
+                    remainingNs -= step
+                }
+                continue
+            case .work(let nextChunk):
+                chunk = nextChunk
             }
 
             var retries = 0
+            var authRefreshes = 0
             while true {
                 if await control.isStopped(taskId) || Task.isCancelled {
                     await planner.markChunkStopped(chunkId: chunk.id)
@@ -450,103 +515,166 @@ public final class FusionDownloadEngine: @unchecked Sendable {
                     req.setValue("bytes=\(chunk.currentOffset)-\(chunk.end)", forHTTPHeaderField: "Range")
                 }
 
+                enum AttemptResult {
+                    case completed
+                    case refreshAuth(Int)
+                }
+
+                var bytesReadThisAttempt: Int64 = 0
                 do {
-                    let (bytesStream, resp) = try await session.bytes(for: req)
-                    guard let httpResp = resp as? HTTPURLResponse else {
-                        throw DownloadEngineError("无效的 HTTP 下载响应")
+                    let result: AttemptResult = try await withConnectionPermit(panKind: link.panKind, limit: panLimit) {
+                        let (bytesStream, resp) = try await session.bytes(for: req)
+                        guard let httpResp = resp as? HTTPURLResponse else {
+                            throw DownloadEngineError("无效的 HTTP 下载响应")
+                        }
+
+                        if [401, 403, 410, 412].contains(httpResp.statusCode) {
+                            bytesStream.task.cancel()
+                            return .refreshAuth(httpResp.statusCode)
+                        }
+
+                        if httpResp.statusCode == 429 || httpResp.statusCode >= 500 {
+                            bytesStream.task.cancel()
+                            throw DownloadEngineError("CDN 返回 HTTP \(httpResp.statusCode)", httpStatus: httpResp.statusCode)
+                        }
+
+                        guard (200..<300).contains(httpResp.statusCode) else {
+                            bytesStream.task.cancel()
+                            throw DownloadEngineError("下载分片失败 (HTTP \(httpResp.statusCode))", httpStatus: httpResp.statusCode)
+                        }
+
+                        // If server ignored Range and returned 200 for a non-zero offset, fail fast rather than corrupting offset
+                        if supportsRanges && chunk.currentOffset > 0 && httpResp.statusCode == 200 {
+                            bytesStream.task.cancel()
+                            throw DownloadEngineError("服务端忽略了 Range 请求，返回 200", httpStatus: 200)
+                        }
+
+                        var buffer = Data()
+                        let flushThreshold = 128 * 1024
+                        buffer.reserveCapacity(flushThreshold)
+                        var writeOffset = chunk.currentOffset
+                        var batchStart = ProcessInfo.processInfo.systemUptime
+
+                        for try await byte in bytesStream {
+                            if await control.isStopped(taskId) || Task.isCancelled {
+                                if !buffer.isEmpty {
+                                    let (accepted, _) = await planner.reportProgress(chunkId: chunk.id, additionalBytes: Int64(buffer.count), speedBps: 0)
+                                    if accepted > 0 {
+                                        try await writer.write(offset: writeOffset, data: buffer.prefix(Int(accepted)))
+                                    }
+                                }
+                                bytesStream.task.cancel()
+                                await planner.markChunkStopped(chunkId: chunk.id)
+                                throw CancellationError()
+                            }
+
+                            buffer.append(byte)
+                            if buffer.count >= flushThreshold {
+                                await rateLimiter.consume(bytes: buffer.count)
+                                let now = ProcessInfo.processInfo.systemUptime
+                                let dt = max(0.001, now - batchStart)
+                                let bps = Double(buffer.count) / dt
+                                batchStart = now
+
+                                let (accepted, endReached) = await planner.reportProgress(
+                                    chunkId: chunk.id,
+                                    additionalBytes: Int64(buffer.count),
+                                    speedBps: bps
+                                )
+                                if accepted > 0 {
+                                    try await writer.write(offset: writeOffset, data: buffer.prefix(Int(accepted)))
+                                    writeOffset += accepted
+                                    chunk.downloaded += accepted
+                                    bytesReadThisAttempt += accepted
+                                    retries = 0
+                                }
+                                buffer.removeAll(keepingCapacity: true)
+                                if endReached {
+                                    bytesStream.task.cancel()
+                                    break
+                                }
+                            }
+                        }
+
+                        if !buffer.isEmpty {
+                            await rateLimiter.consume(bytes: buffer.count)
+                            let (accepted, _) = await planner.reportProgress(
+                                chunkId: chunk.id,
+                                additionalBytes: Int64(buffer.count),
+                                speedBps: 0
+                            )
+                            if accepted > 0 {
+                                try await writer.write(offset: writeOffset, data: buffer.prefix(Int(accepted)))
+                                chunk.downloaded += accepted
+                                bytesReadThisAttempt += accepted
+                                retries = 0
+                            }
+                            buffer.removeAll(keepingCapacity: true)
+                        }
+
+                        return .completed
                     }
 
-                    if [401, 403, 410, 412].contains(httpResp.statusCode) {
-                        if retries < 2, let refreshed = await linkState.refresh(failedLink: link, httpStatus: httpResp.statusCode, using: onRefreshLink) {
-                            _ = refreshed
-                            retries += 1
+                    switch result {
+                    case .completed:
+                        await planner.markChunkStopped(chunkId: chunk.id)
+                        break
+                    case .refreshAuth(let status):
+                        if authRefreshes < 2,
+                           (await linkState.refresh(failedLink: link, httpStatus: status, using: onRefreshLink)) != nil {
+                            authRefreshes += 1
                             continue
                         }
                         let host = url.host ?? ""
                         let suffix = host.isEmpty ? "" : " · \(host)"
-                        throw DownloadEngineError("直链鉴权失败 (HTTP \(httpResp.statusCode)\(suffix))", httpStatus: httpResp.statusCode)
+                        await planner.markChunkStopped(chunkId: chunk.id)
+                        throw DownloadEngineError("直链鉴权失败 (HTTP \(status)\(suffix))", httpStatus: status)
                     }
-
-                    if httpResp.statusCode == 429 || httpResp.statusCode >= 500 {
-                        throw DownloadEngineError("CDN 返回 HTTP \(httpResp.statusCode)", httpStatus: httpResp.statusCode)
-                    }
-
-                    guard (200..<300).contains(httpResp.statusCode) else {
-                        throw DownloadEngineError("下载分片失败 (HTTP \(httpResp.statusCode))", httpStatus: httpResp.statusCode)
-                    }
-
-                    // If server ignored Range and returned 200 for a non-zero offset, fail fast rather than corrupting offset
-                    if supportsRanges && chunk.currentOffset > 0 && httpResp.statusCode == 200 {
-                        throw DownloadEngineError("服务端忽略了 Range 请求，返回 200", httpStatus: 200)
-                    }
-
-                    var buffer = Data()
-                    let flushThreshold = 128 * 1024
-                    buffer.reserveCapacity(flushThreshold)
-                    var writeOffset = chunk.currentOffset
-                    var batchStart = ProcessInfo.processInfo.systemUptime
-
-                    for try await byte in bytesStream {
-                        if await control.isStopped(taskId) || Task.isCancelled {
-                            if !buffer.isEmpty {
-                                let (accepted, _) = await planner.reportProgress(chunkId: chunk.id, additionalBytes: Int64(buffer.count), speedBps: 0)
-                                if accepted > 0 {
-                                    try await writer.write(offset: writeOffset, data: buffer.prefix(Int(accepted)))
-                                }
-                            }
-                            await planner.markChunkStopped(chunkId: chunk.id)
-                            throw CancellationError()
-                        }
-
-                        buffer.append(byte)
-                        if buffer.count >= flushThreshold {
-                            await rateLimiter.consume(bytes: buffer.count)
-                            let now = ProcessInfo.processInfo.systemUptime
-                            let dt = max(0.001, now - batchStart)
-                            let bps = Double(buffer.count) / dt
-                            batchStart = now
-
-                            let (accepted, endReached) = await planner.reportProgress(
-                                chunkId: chunk.id,
-                                additionalBytes: Int64(buffer.count),
-                                speedBps: bps
-                            )
-                            if accepted > 0 {
-                                try await writer.write(offset: writeOffset, data: buffer.prefix(Int(accepted)))
-                                writeOffset += accepted
-                                chunk.downloaded += accepted
-                            }
-                            buffer.removeAll(keepingCapacity: true)
-                            if endReached { break }
-                        }
-                    }
-
-                    if !buffer.isEmpty {
-                        await rateLimiter.consume(bytes: buffer.count)
-                        let (accepted, _) = await planner.reportProgress(
-                            chunkId: chunk.id,
-                            additionalBytes: Int64(buffer.count),
-                            speedBps: 0
-                        )
-                        if accepted > 0 {
-                            try await writer.write(offset: writeOffset, data: buffer.prefix(Int(accepted)))
-                            chunk.downloaded += accepted
-                        }
-                        buffer.removeAll(keepingCapacity: true)
-                    }
-
-                    await planner.markChunkStopped(chunkId: chunk.id)
                     break
                 } catch is CancellationError {
                     await planner.markChunkStopped(chunkId: chunk.id)
                     throw CancellationError()
                 } catch {
-                    retries += 1
-                    if retries > 4 {
-                        await planner.markChunkStopped(chunkId: chunk.id)
-                        throw error
+                    if let de = error as? DownloadEngineError {
+                        let status = de.httpStatus ?? 0
+                        if status == 404 || (status == 200 && de.message.contains("忽略了 Range")) {
+                            await planner.markChunkStopped(chunkId: chunk.id)
+                            throw de
+                        }
+                        if [401, 403, 410, 412].contains(status) {
+                            await planner.markChunkStopped(chunkId: chunk.id)
+                            throw de
+                        }
                     }
-                    try await Task.sleep(nanoseconds: UInt64(retries) * 700_000_000)
+
+                    if bytesReadThisAttempt > 0 {
+                        retries = 1
+                    } else {
+                        retries += 1
+                    }
+
+                    let httpStatus = (error as? DownloadEngineError)?.httpStatus
+                    if let status = httpStatus, (500...504).contains(status), retries == 2 {
+                        _ = await linkState.refresh(failedLink: link, httpStatus: status, using: onRefreshLink)
+                    }
+
+                    if retries <= 4 {
+                        let baseDelay = min(5.0, 0.4 * pow(2.0, Double(retries - 1)))
+                        let jitter = Double.random(in: 0.75...1.25)
+                        let delayNs = UInt64(baseDelay * jitter * 1_000_000_000)
+                        try await Task.sleep(nanoseconds: delayNs)
+                        if await control.isStopped(taskId) || Task.isCancelled {
+                            await planner.markChunkStopped(chunkId: chunk.id)
+                            throw CancellationError()
+                        }
+                        continue
+                    }
+
+                    let deferred = await planner.deferChunk(chunkId: chunk.id, cooldownSeconds: 5.0)
+                    if deferred {
+                        break
+                    }
+                    throw error
                 }
             }
         }
@@ -555,13 +683,19 @@ public final class FusionDownloadEngine: @unchecked Sendable {
     // MARK: - Preflight Probe
 
     private func preflightProbe(
+        taskId: String,
         link: DownloadLink,
         session: URLSession,
+        panLimit: Int,
         linkState: LinkBox,
         onRefreshLink: (@Sendable (Int?) async throws -> DownloadLink?)?
     ) async throws -> (totalBytes: Int64, supportsRanges: Bool, etag: String?) {
         var current = link
-        for attempt in 1...2 {
+        var didAuthRefresh = false
+        for attempt in 1...5 {
+            if await control.isStopped(taskId) || Task.isCancelled {
+                throw CancellationError()
+            }
             guard let url = URL(string: current.url) else {
                 throw DownloadEngineError("无效的下载直链")
             }
@@ -572,19 +706,57 @@ public final class FusionDownloadEngine: @unchecked Sendable {
             }
             req.setValue("bytes=0-0", forHTTPHeaderField: "Range")
 
-            let (bytesStream, resp) = try await session.bytes(for: req)
-            // Cancel stream immediately after headers arrive
-            bytesStream.task.cancel()
+            let httpResp: HTTPURLResponse?
+            do {
+                httpResp = try await withConnectionPermit(panKind: current.panKind, limit: panLimit) {
+                    let (bytesStream, resp) = try await session.bytes(for: req)
+                    // Cancel stream immediately after headers arrive
+                    bytesStream.task.cancel()
+                    return resp as? HTTPURLResponse
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if attempt < 4 {
+                    let baseDelay = min(4.0, 0.4 * pow(2.0, Double(attempt - 1)))
+                    let jitter = Double.random(in: 0.75...1.25)
+                    try await Task.sleep(nanoseconds: UInt64(baseDelay * jitter * 1_000_000_000))
+                    continue
+                }
+                throw error
+            }
 
-            guard let httpResp = resp as? HTTPURLResponse else {
+            guard let httpResp else {
                 return (current.size, false, nil)
             }
 
-            if [401, 403, 410, 412].contains(httpResp.statusCode),
-               attempt == 1,
-               let refreshed = await linkState.refresh(failedLink: current, httpStatus: httpResp.statusCode, using: onRefreshLink) {
-                current = refreshed
-                continue
+            if [401, 403, 410, 412].contains(httpResp.statusCode) {
+                if !didAuthRefresh {
+                    didAuthRefresh = true
+                    if let refreshed = await linkState.refresh(failedLink: current, httpStatus: httpResp.statusCode, using: onRefreshLink) {
+                        current = refreshed
+                        continue
+                    }
+                }
+                let host = (httpResp.url ?? url).host ?? ""
+                let suffix = host.isEmpty ? "" : " · \(host)"
+                throw DownloadEngineError("预检直链失败 (HTTP \(httpResp.statusCode)\(suffix))", httpStatus: httpResp.statusCode)
+            }
+
+            if httpResp.statusCode == 429 || (500...504).contains(httpResp.statusCode) {
+                if attempt < 5 {
+                    if attempt >= 2,
+                       let refreshed = await linkState.refresh(failedLink: current, httpStatus: httpResp.statusCode, using: onRefreshLink) {
+                        current = refreshed
+                    }
+                    let baseDelay = min(4.0, 0.35 * pow(2.0, Double(attempt - 1)))
+                    let jitter = Double.random(in: 0.75...1.25)
+                    try await Task.sleep(nanoseconds: UInt64(baseDelay * jitter * 1_000_000_000))
+                    continue
+                }
+                let host = (httpResp.url ?? url).host ?? ""
+                let suffix = host.isEmpty ? "" : " · \(host)"
+                throw DownloadEngineError("预检直链失败 (HTTP \(httpResp.statusCode)\(suffix))", httpStatus: httpResp.statusCode)
             }
 
             guard (200..<300).contains(httpResp.statusCode) || httpResp.statusCode == 416 else {
@@ -684,6 +856,70 @@ public final class FusionDownloadEngine: @unchecked Sendable {
     }
 }
 
+private actor PanConnectionPool {
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
+    private var activeCounts: [PanKind: Int] = [:]
+    private var waiters: [PanKind: [Waiter]] = [:]
+
+    func acquire(panKind: PanKind, limit: Int) async throws {
+        let cap = max(1, limit)
+        if Task.isCancelled {
+            throw CancellationError()
+        }
+        let current = activeCounts[panKind] ?? 0
+        if current < cap {
+            activeCounts[panKind] = current + 1
+            return
+        }
+
+        let waiterId = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                let latest = activeCounts[panKind] ?? 0
+                if latest < cap {
+                    activeCounts[panKind] = latest + 1
+                    continuation.resume()
+                    return
+                }
+                waiters[panKind, default: []].append(Waiter(id: waiterId, continuation: continuation))
+            }
+        } onCancel: {
+            Task {
+                await self.cancelWaiter(id: waiterId, panKind: panKind)
+            }
+        }
+    }
+
+    private func cancelWaiter(id: UUID, panKind: PanKind) {
+        guard var queue = waiters[panKind],
+              let idx = queue.firstIndex(where: { $0.id == id }) else {
+            return
+        }
+        let waiter = queue.remove(at: idx)
+        waiters[panKind] = queue
+        waiter.continuation.resume(throwing: CancellationError())
+    }
+
+    func release(panKind: PanKind) {
+        if var queue = waiters[panKind], !queue.isEmpty {
+            let next = queue.removeFirst()
+            waiters[panKind] = queue
+            next.continuation.resume()
+            return
+        }
+        let current = activeCounts[panKind] ?? 0
+        activeCounts[panKind] = max(0, current - 1)
+    }
+}
+
 private actor LinkBox {
     private var link: DownloadLink
     private var lastRefreshAt: Date = .distantPast
@@ -715,13 +951,17 @@ private actor LinkBox {
             try? await provider(httpStatus)
         }
         inFlight = task
-        let result = await task.value
+        let rawResult = await task.value
         inFlight = nil
-        if let result {
+        if var result = rawResult {
+            if !link.outputPath.isEmpty {
+                result.outputPath = link.outputPath
+            }
             link = result
             lastRefreshAt = Date()
+            return result
         }
-        return result
+        return nil
     }
 }
 

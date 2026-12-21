@@ -30,9 +30,11 @@ final class DownloadEngineTests: XCTestCase {
 
         // Start local Python HTTP server supporting Range requests
         let script = """
-        import http.server, os, re, sys
+        import http.server, os, re, sys, threading
         FILE_PATH = sys.argv[1]
         FILE_SIZE = os.path.getsize(FILE_PATH)
+        STATE_LOCK = threading.Lock()
+        COUNTERS = {'flaky_preflight': 0, 'flaky_mid': 0}
 
         class RangeHandler(http.server.BaseHTTPRequestHandler):
             def log_message(self, format, *args): pass
@@ -47,6 +49,20 @@ final class DownloadEngineTests: XCTestCase {
                     self.send_header('Content-Length', '0')
                     self.end_headers()
                     return
+                if self.path == '/overloaded-node.bin':
+                    self.send_response(503)
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+                if self.path == '/flaky-preflight.bin':
+                    with STATE_LOCK:
+                        COUNTERS['flaky_preflight'] += 1
+                        hit = COUNTERS['flaky_preflight']
+                    if hit <= 2:
+                        self.send_response(503)
+                        self.send_header('Content-Length', '0')
+                        self.end_headers()
+                        return
                 if self.path == '/fresh.bin':
                     cookie = self.headers.get('Cookie', '')
                     if '__puus=refreshed' not in cookie:
@@ -61,6 +77,15 @@ final class DownloadEngineTests: XCTestCase {
                         start = int(m.group(1))
                         end = int(m.group(2)) if m.group(2) else FILE_SIZE - 1
                         end = min(end, FILE_SIZE - 1)
+                        if self.path == '/flaky-mid.bin' and start > 0:
+                            with STATE_LOCK:
+                                COUNTERS['flaky_mid'] += 1
+                                hit_mid = COUNTERS['flaky_mid']
+                            if hit_mid <= 3:
+                                self.send_response(503)
+                                self.send_header('Content-Length', '0')
+                                self.end_headers()
+                                return
                         length = max(0, end - start + 1)
                         self.send_response(206)
                         self.send_header('Content-Type', 'application/octet-stream')
@@ -368,5 +393,206 @@ final class DownloadEngineTests: XCTestCase {
             return
         }
         XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: finalPath)), sourcePayload)
+    }
+
+    func testPreflight503RetriesAndRefreshesToHealthyNode() async throws {
+        let outDir = tempDir.appendingPathComponent("out_503_refresh", isDirectory: true)
+        let engine = FusionDownloadEngine()
+        let initialLink = DownloadLink(
+            panKind: .xunlei,
+            fid: "f-503",
+            filename: "node503.bin",
+            outputPath: "node503.bin",
+            url: "http://127.0.0.1:\(serverPort)/overloaded-node.bin",
+            size: Int64(sourcePayload.count),
+            sha256: sourceSha256
+        )
+        let job = DownloadJobRequest(
+            taskId: "t-503",
+            link: initialLink,
+            destinationDirectory: outDir.path,
+            accountFingerprint: "xunlei:id:test",
+            connections: 4,
+            strictHashVerify: true,
+            followSystemProxy: false,
+            panConnectionLimit: 16
+        )
+
+        final class StatusCapture: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: Int?
+            func set(_ v: Int?) { lock.lock(); value = v; lock.unlock() }
+            func get() -> Int? { lock.lock(); defer { lock.unlock() }; return value }
+        }
+        let captured = StatusCapture()
+        let port = serverPort
+        let expectedSize = Int64(sourcePayload.count)
+        let expectedHash = sourceSha256
+
+        let outcome = try await engine.download(
+            job: job,
+            onProgress: { _ in },
+            onRefreshLink: { status in
+                captured.set(status)
+                return DownloadLink(
+                    panKind: .xunlei,
+                    fid: "f-503",
+                    filename: "node503.bin",
+                    outputPath: "node503.bin",
+                    url: "http://127.0.0.1:\(port)/fixture.bin",
+                    size: expectedSize,
+                    sha256: expectedHash
+                )
+            }
+        )
+
+        XCTAssertEqual(captured.get(), 503)
+        guard case .completed(let finalPath, let totalBytes) = outcome else {
+            XCTFail("Expected completed outcome after 503 node refresh, got \(outcome)")
+            return
+        }
+        XCTAssertEqual(totalBytes, expectedSize)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: finalPath)), sourcePayload)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: finalPath + ".gezi.resume"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: finalPath + ".gezi.part"))
+    }
+
+    func testMidDownload503RecoversWithoutFailingTask() async throws {
+        let outDir = tempDir.appendingPathComponent("out_mid_503", isDirectory: true)
+        let engine = FusionDownloadEngine()
+        let link = DownloadLink(
+            panKind: .xunlei,
+            fid: "f-mid-503",
+            filename: "mid503.bin",
+            outputPath: "mid503.bin",
+            url: "http://127.0.0.1:\(serverPort)/flaky-mid.bin",
+            size: Int64(sourcePayload.count),
+            sha256: sourceSha256
+        )
+        let job = DownloadJobRequest(
+            taskId: "t-mid-503",
+            link: link,
+            destinationDirectory: outDir.path,
+            accountFingerprint: "xunlei:id:test",
+            connections: 4,
+            strictHashVerify: true,
+            followSystemProxy: false,
+            panConnectionLimit: 16
+        )
+
+        let outcome = try await engine.download(job: job, onProgress: { _ in })
+        guard case .completed(let finalPath, let totalBytes) = outcome else {
+            XCTFail("Expected completed outcome after mid-download 503s, got \(outcome)")
+            return
+        }
+        XCTAssertEqual(totalBytes, Int64(sourcePayload.count))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: finalPath)), sourcePayload)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: finalPath + ".gezi.resume"))
+    }
+
+    func testSubfolderAutoResumeWithoutExistingSnapshotAndCleansUpResumeFile() async throws {
+        let outDir = tempDir.appendingPathComponent("out_sub_resume", isDirectory: true)
+        let relPath = "sub/nested/resume.bin"
+        let limiter = GlobalRateLimiter(limitBytesPerSec: 512 * 1024)
+        let engine = FusionDownloadEngine(rateLimiter: limiter)
+        let initialLink = DownloadLink(
+            panKind: .xunlei,
+            fid: "f-sub",
+            filename: "resume.bin",
+            outputPath: relPath,
+            url: "http://127.0.0.1:\(serverPort)/fixture.bin",
+            size: Int64(sourcePayload.count),
+            sha256: sourceSha256
+        )
+        let job1 = DownloadJobRequest(
+            taskId: "t-sub-resume",
+            link: initialLink,
+            destinationDirectory: outDir.path,
+            accountFingerprint: "xunlei:id:test",
+            connections: 4,
+            strictHashVerify: true,
+            followSystemProxy: false,
+            panConnectionLimit: 16
+        )
+
+        Task {
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            await engine.requestPause(taskId: "t-sub-resume")
+        }
+
+        let pausedOutcome = try await engine.download(job: job1, onProgress: { _ in })
+        guard case .paused = pausedOutcome else {
+            XCTFail("Expected paused outcome, got \(pausedOutcome)")
+            return
+        }
+
+        let nestedDest = outDir.appendingPathComponent(relPath).path
+        XCTAssertTrue(FileManager.default.fileExists(atPath: nestedDest + ".gezi.part"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: nestedDest + ".gezi.resume"))
+
+        // Resume with existingResume == nil AND force link refresh whose returned link omits outputPath
+        await limiter.updateLimit(0)
+        final class ProgressTracker: @unchecked Sendable {
+            private let lock = NSLock()
+            var firstDownloaded: Int64?
+            func record(_ bytes: Int64) {
+                lock.lock()
+                if firstDownloaded == nil && bytes > 0 { firstDownloaded = bytes }
+                lock.unlock()
+            }
+        }
+        let tracker = ProgressTracker()
+        let port = serverPort
+        let expectedSize = Int64(sourcePayload.count)
+        let expectedHash = sourceSha256
+        let staleNodeLink = DownloadLink(
+            panKind: .xunlei,
+            fid: "f-sub",
+            filename: "resume.bin",
+            outputPath: relPath,
+            url: "http://127.0.0.1:\(port)/overloaded-node.bin",
+            size: expectedSize,
+            sha256: expectedHash
+        )
+        let job2 = DownloadJobRequest(
+            taskId: "t-sub-resume",
+            link: staleNodeLink,
+            destinationDirectory: outDir.path,
+            accountFingerprint: "xunlei:id:test",
+            connections: 4,
+            strictHashVerify: true,
+            followSystemProxy: false,
+            existingResume: nil,
+            panConnectionLimit: 16
+        )
+
+        let outcome = try await engine.download(
+            job: job2,
+            onProgress: { progress in tracker.record(progress.downloadedBytes) },
+            onRefreshLink: { _ in
+                // Deliberately omit outputPath to verify LinkBox preserves subfolder path
+                return DownloadLink(
+                    panKind: .xunlei,
+                    fid: "f-sub",
+                    filename: "resume.bin",
+                    outputPath: "",
+                    url: "http://127.0.0.1:\(port)/fixture.bin",
+                    size: expectedSize,
+                    sha256: expectedHash
+                )
+            }
+        )
+
+        guard case .completed(let finalPath, _) = outcome else {
+            XCTFail("Expected completed outcome from subfolder auto-resume, got \(outcome)")
+            return
+        }
+        XCTAssertEqual(finalPath, nestedDest)
+        XCTAssertNotNil(tracker.firstDownloaded)
+        XCTAssertGreaterThan(tracker.firstDownloaded ?? 0, 0)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: finalPath)), sourcePayload)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outDir.appendingPathComponent("resume.bin").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: nestedDest + ".gezi.part"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: nestedDest + ".gezi.resume"))
     }
 }

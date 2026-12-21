@@ -8,16 +8,33 @@ public struct LaneTelemetry: Sendable, Equatable, Identifiable {
     public let isActive: Bool
 }
 
+public enum ChunkWorkOrder: Sendable {
+    case work(ResumeChunkSnapshot)
+    case wait(TimeInterval)
+    case done
+}
+
 public actor ChunkPlanner {
     private var chunks: [ResumeChunkSnapshot]
     private var activeIds: Set<Int> = []
     private var laneSpeeds: [Int: Double] = [:]
+    private var cooldownUntil: [Int: Date] = [:]
+    private var consecutiveNoProgressFails: [Int: Int] = [:]
     private var nextChunkId: Int
     private let totalBytes: Int64
     private let minStealSplitBytes: Int64 = 2 * 1024 * 1024
+    private let maxNoProgressRoundsPerChunk: Int
 
-    public init(totalBytes: Int64, connections: Int, isMediaForStreaming: Bool, isHdd: Bool, existingChunks: [ResumeChunkSnapshot]? = nil) {
+    public init(
+        totalBytes: Int64,
+        connections: Int,
+        isMediaForStreaming: Bool,
+        isHdd: Bool,
+        existingChunks: [ResumeChunkSnapshot]? = nil,
+        maxNoProgressRoundsPerChunk: Int = 5
+    ) {
         self.totalBytes = totalBytes
+        self.maxNoProgressRoundsPerChunk = max(1, maxNoProgressRoundsPerChunk)
         if let existingChunks, !existingChunks.isEmpty {
             self.chunks = existingChunks
             self.nextChunkId = (existingChunks.map(\.id).max() ?? 0) + 1
@@ -60,11 +77,17 @@ public actor ChunkPlanner {
         }
     }
 
-    public func nextWorkChunk() -> ResumeChunkSnapshot? {
-        // 1. Pick first unstarted or incomplete non-active chunk (preferring chunk 0 & tail for streaming)
-        if let idx = chunks.firstIndex(where: { !$0.isCompleted && !activeIds.contains($0.id) }) {
-            activeIds.insert(chunks[idx].id)
-            return chunks[idx]
+    public func nextWorkOrder(now: Date = Date()) -> ChunkWorkOrder {
+        // 1. Pick first unstarted or incomplete non-active chunk that is not cooling down
+        if let idx = chunks.firstIndex(where: {
+            !$0.isCompleted
+                && !activeIds.contains($0.id)
+                && (cooldownUntil[$0.id] ?? .distantPast) <= now
+        }) {
+            let cid = chunks[idx].id
+            cooldownUntil.removeValue(forKey: cid)
+            activeIds.insert(cid)
+            return .work(chunks[idx])
         }
 
         // 2. Work stealing: find active chunk with largest remaining bytes >= minStealSplitBytes
@@ -77,21 +100,57 @@ public actor ChunkPlanner {
                 bestIdx = idx
             }
         }
-        guard let targetIdx = bestIdx else { return nil }
-
-        let target = chunks[targetIdx]
-        let splitPoint = target.currentOffset + (target.remaining / 2)
-        guard splitPoint > target.currentOffset && splitPoint <= target.end else {
-            return nil
+        if let targetIdx = bestIdx {
+            let target = chunks[targetIdx]
+            let splitPoint = target.currentOffset + (target.remaining / 2)
+            if splitPoint > target.currentOffset && splitPoint <= target.end {
+                let oldEnd = target.end
+                chunks[targetIdx].end = splitPoint - 1
+                let stolen = ResumeChunkSnapshot(id: nextChunkId, start: splitPoint, end: oldEnd, downloaded: 0)
+                nextChunkId += 1
+                chunks.append(stolen)
+                activeIds.insert(stolen.id)
+                return .work(stolen)
+            }
         }
 
-        let oldEnd = target.end
-        chunks[targetIdx].end = splitPoint - 1
-        let stolen = ResumeChunkSnapshot(id: nextChunkId, start: splitPoint, end: oldEnd, downloaded: 0)
-        nextChunkId += 1
-        chunks.append(stolen)
-        activeIds.insert(stolen.id)
-        return stolen
+        // 3. If incomplete non-active chunks are cooling down, wait for the earliest one
+        var earliestRemaining: TimeInterval?
+        for c in chunks where !c.isCompleted && !activeIds.contains(c.id) {
+            if let until = cooldownUntil[c.id], until > now {
+                let rem = until.timeIntervalSince(now)
+                if let current = earliestRemaining {
+                    earliestRemaining = min(current, rem)
+                } else {
+                    earliestRemaining = rem
+                }
+            }
+        }
+        if let minRemaining = earliestRemaining {
+            return .wait(max(0.1, min(minRemaining, 10.0)))
+        }
+
+        return .done
+    }
+
+    public func nextWorkChunk() -> ResumeChunkSnapshot? {
+        if case .work(let chunk) = nextWorkOrder() {
+            return chunk
+        }
+        return nil
+    }
+
+    public func deferChunk(chunkId: Int, cooldownSeconds: TimeInterval, now: Date = Date()) -> Bool {
+        activeIds.remove(chunkId)
+        laneSpeeds[chunkId] = 0
+        let nextFails = (consecutiveNoProgressFails[chunkId] ?? 0) + 1
+        consecutiveNoProgressFails[chunkId] = nextFails
+        if nextFails > maxNoProgressRoundsPerChunk {
+            cooldownUntil.removeValue(forKey: chunkId)
+            return false
+        }
+        cooldownUntil[chunkId] = now.addingTimeInterval(max(0.2, cooldownSeconds))
+        return true
     }
 
     public func reportProgress(chunkId: Int, additionalBytes: Int64, speedBps: Double) -> (acceptedBytes: Int64, chunkEndReached: Bool) {
@@ -101,6 +160,9 @@ public actor ChunkPlanner {
         let maxAllow = chunks[idx].end >= 0 ? chunks[idx].remaining : additionalBytes
         let accepted = min(additionalBytes, maxAllow)
         chunks[idx].downloaded += accepted
+        if accepted > 0 {
+            consecutiveNoProgressFails[chunkId] = 0
+        }
         laneSpeeds[chunkId] = speedBps
         let done = chunks[idx].end >= 0 && chunks[idx].remaining == 0
         return (accepted, done)
@@ -109,6 +171,10 @@ public actor ChunkPlanner {
     public func markChunkStopped(chunkId: Int) {
         activeIds.remove(chunkId)
         laneSpeeds[chunkId] = 0
+        if let c = chunks.first(where: { $0.id == chunkId }), c.isCompleted {
+            cooldownUntil.removeValue(forKey: chunkId)
+            consecutiveNoProgressFails.removeValue(forKey: chunkId)
+        }
     }
 
     public func currentEnd(for chunkId: Int) -> Int64? {

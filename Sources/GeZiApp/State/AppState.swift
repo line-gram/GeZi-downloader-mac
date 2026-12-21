@@ -609,6 +609,7 @@ public final class AppState: ObservableObject {
             log("解析成功：[\(ref.kind.shortName)] \(ref.shareId)（\(entries.count) 项）", category: "Parse")
             showToast("解析成功，共 \(entries.count) 项", tone: .success)
         } catch {
+            markAccountNeedsRenewIfAuthExpired(panKind: ref.kind, error: error)
             log("解析失败：\(error.localizedDescription)", level: "ERROR", category: "Parse")
             showToast(error.localizedDescription, tone: .error)
         }
@@ -648,6 +649,7 @@ public final class AppState: ObservableObject {
                 breadcrumbs.append((fid, name))
             }
         } catch {
+            markAccountNeedsRenewIfAuthExpired(panKind: activePan, error: error)
             showToast("读取目录失败：\(error.localizedDescription)", tone: .error)
             log("读取目录失败：\(error.localizedDescription)", level: "ERROR", category: "Browse")
         }
@@ -847,6 +849,7 @@ public final class AppState: ObservableObject {
             log("入队 \(resolved.links.count) 个任务（\(kind.displayName)，noSave=\(noSave)）", category: "Download")
             scheduleQueuePump()
         } catch {
+            markAccountNeedsRenewIfAuthExpired(panKind: kind, error: error)
             showToast("取链失败：\(error.localizedDescription)", tone: .error)
             log("取链失败：\(error.localizedDescription)", level: "ERROR", category: "Download")
         }
@@ -879,11 +882,25 @@ public final class AppState: ObservableObject {
                 Task { await provider.cleanupSavedFiles(fids: resolved.savedCleanupFids, account: acc) }
             }
         } catch {
+            markAccountNeedsRenewIfAuthExpired(panKind: kind, error: error)
             showToast("获取直链失败：\(error.localizedDescription)", tone: .error)
         }
     }
 
     // MARK: - Task Queue & Lifecycle
+
+    private func markAccountNeedsRenewIfAuthExpired(panKind: PanKind, error: Error) {
+        guard panKind == .xunlei,
+              let apiErr = error as? PanApiError,
+              apiErr.httpStatus == 401,
+              let acc = activeAccount(for: panKind),
+              let idx = accounts.firstIndex(where: { $0.id == acc.id }) else {
+            return
+        }
+        accounts[idx].status = .needsRenew
+        accounts[idx].statusMessage = apiErr.message
+        persistAccounts()
+    }
 
     public func scheduleQueuePump() {
         let runningCount = tasks.filter { $0.status == .downloading }.count
@@ -892,33 +909,50 @@ public final class AppState: ObservableObject {
         guard runningCount < maxConcurrent else { return }
 
         let slots = maxConcurrent - runningCount
-        let queued = tasks.filter { $0.status == .queued }.suffix(slots)
-        for task in queued {
-            startTaskWorker(task)
+        let queuedBatch = Array(tasks.filter { $0.status == .queued }.suffix(slots))
+        var projectedByPan: [PanKind: Int] = [:]
+        for t in tasks where t.status == .downloading {
+            projectedByPan[t.panKind, default: 0] += 1
+        }
+        for t in queuedBatch {
+            projectedByPan[t.panKind, default: 0] += 1
+        }
+        for task in queuedBatch {
+            startTaskWorker(task, plannedSamePan: max(1, projectedByPan[task.panKind] ?? 1))
         }
         sleepGuard.update(activeDownloadCount: tasks.filter { $0.status == .downloading }.count)
     }
 
-    private func startTaskWorker(_ task: LiveDownloadTask) {
+    private func startTaskWorker(_ task: LiveDownloadTask, plannedSamePan: Int = 1) {
         guard activeWorkers[task.id] == nil else { return }
         task.status = .downloading
         task.errorMessage = nil
 
+        if task.existingResume == nil,
+           let snap = ResumeStore.load(from: URL(fileURLWithPath: task.resumeFilePath)) {
+            task.existingResume = snap
+            if task.downloadedBytes < snap.downloadedBytes {
+                task.downloadedBytes = snap.downloadedBytes
+            }
+        }
+
         let isHdd = detectedMediaKind == .hdd
-        let conns = PanConnBudget.effectiveConnections(
+        let panCap = PanConnBudget.effectiveConnections(
             panKind: task.panKind,
             configured: settings.panConnections[task.panKind.rawValue],
             speedTier: settings.speedTier,
             isHdd: isHdd,
             hddCap: settings.hddConnectionCap
         )
+        let runningSamePan = max(plannedSamePan, tasks.filter { $0.status == .downloading && $0.panKind == task.panKind }.count)
+        let conns = max(1, panCap / max(1, runningSamePan))
 
         let worker = Task { [weak self] in
             guard let self else { return }
 
             // Refresh expired/rejected link or sync newest session Cookie before preflight
             let needsLinkRefresh = task.link.url.isEmpty
-                || (task.lastHttpStatus.map { [401, 403, 410, 412].contains($0) } ?? false)
+                || (task.lastHttpStatus.map { [401, 403, 410, 412, 500, 502, 503, 504].contains($0) } ?? false)
                 || Date().timeIntervalSince(task.linkFetchedAt) > 240
             if needsLinkRefresh {
                 if let refreshed = await self.refreshDirectLink(for: task, failedHttpStatus: task.lastHttpStatus) {
@@ -944,7 +978,8 @@ public final class AppState: ObservableObject {
                 isHdd: isHdd,
                 strictHashVerify: self.settings.strictHashVerify,
                 followSystemProxy: self.settings.followSystemProxy,
-                existingResume: task.existingResume
+                existingResume: task.existingResume,
+                panConnectionLimit: panCap
             )
 
             do {
@@ -1016,6 +1051,7 @@ public final class AppState: ObservableObject {
                     if let de = error as? DownloadEngineError {
                         task.lastHttpStatus = de.httpStatus
                     }
+                    task.existingResume = ResumeStore.load(from: URL(fileURLWithPath: task.resumeFilePath)) ?? task.existingResume
                     self.upsertPendingResume(from: task)
                     self.log("下载失败：\(task.filename) — \(error.localizedDescription)", level: "ERROR", category: "Download")
                     self.scheduleQueuePump()
@@ -1044,10 +1080,17 @@ public final class AppState: ObservableObject {
             }
         }
 
+        let preservedOutputPath = task.link.outputPath.isEmpty ? task.filename : task.link.outputPath
+
         do {
             // Step 2: Saved files (!noSave) live in the user's own drive — refresh via own fid directly!
             if !task.noSave, let acc = activeAcc, !task.link.fid.isEmpty {
-                let ownEntry = PanFileEntry(fid: task.link.fid, name: task.filename, size: task.totalBytes)
+                let ownEntry = PanFileEntry(
+                    fid: task.link.fid,
+                    name: task.filename,
+                    size: task.totalBytes,
+                    relativePath: preservedOutputPath
+                )
                 do {
                     let res = try await provider.resolveDownloadLinks(
                         files: [ownEntry],
@@ -1056,7 +1099,8 @@ public final class AppState: ObservableObject {
                         noSave: true,
                         saveFolderName: "GeZi"
                     )
-                    if let fresh = res.links.first {
+                    if var fresh = res.links.first {
+                        fresh.outputPath = preservedOutputPath
                         task.link = fresh
                         task.linkFetchedAt = Date()
                         log("已自动刷新直链：\(task.filename)", category: "Download")
@@ -1081,7 +1125,8 @@ public final class AppState: ObservableObject {
                     fid: targetFid,
                     name: task.filename,
                     size: task.totalBytes,
-                    token: task.shareFidToken
+                    token: task.shareFidToken,
+                    relativePath: preservedOutputPath
                 )
                 let res = try await provider.resolveDownloadLinks(
                     files: [shareEntry],
@@ -1090,7 +1135,8 @@ public final class AppState: ObservableObject {
                     noSave: task.noSave,
                     saveFolderName: "GeZi"
                 )
-                if let fresh = res.links.first {
+                if var fresh = res.links.first {
+                    fresh.outputPath = preservedOutputPath
                     task.link = fresh
                     task.linkFetchedAt = Date()
                     if !res.savedCleanupFids.isEmpty {

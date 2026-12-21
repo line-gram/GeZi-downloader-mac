@@ -61,10 +61,18 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
             sessions[key] ?? AccountSession()
         }
 
-        func updateCaptcha(key: String, token: String, deviceId: String? = nil) -> AccountSession {
+        func updateCaptcha(
+            key: String,
+            token: String,
+            deviceId: String? = nil,
+            accessToken: String? = nil,
+            refreshToken: String? = nil
+        ) -> AccountSession {
             var s = sessions[key] ?? AccountSession()
             if !token.isEmpty { s.captchaToken = token }
             if let deviceId, !deviceId.isEmpty { s.deviceId = deviceId }
+            if let accessToken, !accessToken.isEmpty { s.accessToken = accessToken }
+            if let refreshToken, !refreshToken.isEmpty { s.refreshToken = refreshToken }
             sessions[key] = s
             return s
         }
@@ -268,6 +276,13 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
         }
     }
 
+    private func syncClientId(in query: inout [(String, String)], clientId: String) {
+        guard !clientId.isEmpty else { return }
+        for idx in query.indices where query[idx].0.caseInsensitiveCompare("client_id") == .orderedSame {
+            query[idx].1 = clientId
+        }
+    }
+
     // MARK: - Account Verification & Renew
 
     public func verifyAccount(_ account: PanAccount) async -> AccountVerifyResult {
@@ -386,13 +401,54 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
         var acc = account
         let key = sessionKey(for: acc)
         var session = await state.seedAndRead(key: key, rawCredential: acc.credential, extraDeviceId: acc.extraMeta["deviceId"])
-        guard !session.refreshToken.isEmpty else {
+        let clientId = resolveClientId(accessToken: session.accessToken)
+        var renewed: (accessToken: String, refreshToken: String)?
+        var refreshError: Error?
+
+        if !session.refreshToken.isEmpty {
+            do {
+                renewed = try await refreshTokens(refreshToken: session.refreshToken, deviceId: session.deviceId, clientIdHint: clientId)
+            } catch {
+                refreshError = error
+            }
+        }
+
+        if renewed == nil, let refresher = currentCaptchaRefresher() {
+            let req = XunleiCaptchaFetchRequest(
+                clientId: clientId,
+                accessToken: session.accessToken,
+                refreshToken: session.refreshToken,
+                userId: resolveUserId(accessToken: session.accessToken),
+                preferFreshTokens: true
+            )
+            if let webRes = await state.coalescedCaptcha(key: key, operation: { await refresher(req) }) {
+                let newAt = (webRes.accessToken?.isEmpty == false && webRes.accessToken != session.accessToken) ? webRes.accessToken : nil
+                let newRt = (webRes.refreshToken?.isEmpty == false && webRes.refreshToken != session.refreshToken) ? webRes.refreshToken : nil
+                session = await state.updateCaptcha(
+                    key: key,
+                    token: webRes.captchaToken,
+                    deviceId: webRes.primaryDeviceId,
+                    accessToken: newAt,
+                    refreshToken: newRt
+                )
+                notifySessionUpdated(accountId: acc.id, session: session)
+                if let newAt {
+                    renewed = (newAt, newRt ?? session.refreshToken)
+                } else if let newRt {
+                    renewed = try? await refreshTokens(refreshToken: newRt, deviceId: session.deviceId, clientIdHint: clientId)
+                }
+            }
+        }
+
+        if let renewed {
+            session = await state.updateTokens(key: key, accessToken: renewed.accessToken, refreshToken: renewed.refreshToken)
+            notifySessionUpdated(accountId: acc.id, session: session)
+        } else if let refreshError {
+            throw refreshError
+        } else {
             throw PanApiError("缺少 refresh_token，请通过「内嵌登录」重新授权迅雷云盘。")
         }
-        let clientId = resolveClientId(accessToken: session.accessToken)
-        let renewed = try await refreshTokens(refreshToken: session.refreshToken, deviceId: session.deviceId, clientIdHint: clientId)
-        session = await state.updateTokens(key: key, accessToken: renewed.accessToken, refreshToken: renewed.refreshToken)
-        notifySessionUpdated(accountId: acc.id, session: session)
+
         acc.extraMeta["deviceId"] = session.deviceId
         acc.credential = Self.encodeCredential(
             accessToken: session.accessToken,
@@ -436,18 +492,24 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
             let json = PanHttp.parseJSON(data) ?? [:]
             guard (200..<300).contains(resp.statusCode),
                   let at = PanJSON.str(json, "access_token") ?? PanJSON.str(json, "accessToken"), !at.isEmpty else {
-                throw PanApiError("刷新迅雷令牌失败 (HTTP \(resp.statusCode))", httpStatus: resp.statusCode)
+                let errCode = PanJSON.str(json, "error")
+                let detail = PanJSON.str(json, "error_description") ?? PanJSON.str(json, "message") ?? errCode ?? ""
+                let suffix = detail.isEmpty ? "" : "：\(detail)"
+                throw PanApiError("刷新迅雷令牌失败 (HTTP \(resp.statusCode)\(suffix))", code: errCode, httpStatus: resp.statusCode)
             }
             let rt = PanJSON.str(json, "refresh_token") ?? PanJSON.str(json, "refreshToken") ?? refreshToken
             return (at, rt)
         } else {
             // Web refresh: NO client_secret, Desktop UA, matching Sec-Ch-Ua headers
+            let webCid = (!clientIdHint.isEmpty && clientIdHint != XunleiConstants.appClientId)
+                ? clientIdHint
+                : XunleiConstants.webClientId
             let headers: [String: String] = [
                 "User-Agent": XunleiConstants.desktopUa,
                 "Accept": "application/json, text/plain, */*",
                 "Origin": "https://pan.xunlei.com",
                 "Referer": "https://pan.xunlei.com/",
-                "X-Client-Id": XunleiConstants.webClientId,
+                "X-Client-Id": webCid,
                 "X-Device-Id": deviceId,
                 "Sec-Ch-Ua": "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"",
                 "Sec-Ch-Ua-Mobile": "?0",
@@ -459,14 +521,17 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
                 headers: headers,
                 jsonBody: [
                     "grant_type": "refresh_token",
-                    "client_id": XunleiConstants.webClientId,
+                    "client_id": webCid,
                     "refresh_token": refreshToken
                 ]
             )
             let json = PanHttp.parseJSON(data) ?? [:]
             guard (200..<300).contains(resp.statusCode),
                   let at = PanJSON.str(json, "access_token") ?? PanJSON.str(json, "accessToken"), !at.isEmpty else {
-                throw PanApiError("刷新迅雷网页令牌失败 (HTTP \(resp.statusCode))", httpStatus: resp.statusCode)
+                let errCode = PanJSON.str(json, "error")
+                let detail = PanJSON.str(json, "error_description") ?? PanJSON.str(json, "message") ?? errCode ?? ""
+                let suffix = detail.isEmpty ? "" : "：\(detail)"
+                throw PanApiError("刷新迅雷网页令牌失败 (HTTP \(resp.statusCode)\(suffix))", code: errCode, httpStatus: resp.statusCode)
             }
             let rt = PanJSON.str(json, "refresh_token") ?? PanJSON.str(json, "refreshToken") ?? refreshToken
             return (at, rt)
@@ -492,7 +557,8 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
                 ("client_id", clientId)
             ],
             method: "GET",
-            body: nil
+            body: nil,
+            allowAnonymousFallback: true
         )
 
         let status = PanJSON.str(res, "share_status") ?? ""
@@ -555,7 +621,8 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
                 url: url,
                 query: query,
                 method: "GET",
-                body: nil
+                body: nil,
+                allowAnonymousFallback: true
             )
 
             if isRoot {
@@ -969,14 +1036,23 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
         url: String,
         query: [(String, String)],
         method: String,
-        body: Any?
+        body: Any?,
+        allowAnonymousFallback: Bool = false
     ) async throws -> [String: Any] {
         var mutableQuery = query
-        var didRefreshToken = false
+        var didTryAuthRecovery = false
+        var forceAnonymous = false
+        var captchaAttempts = 0
+        var pendingAltDeviceId: String?
 
         while true {
             var session = await state.session(for: sessionKey)
-            syncDeviceId(in: &mutableQuery, deviceId: session.deviceId)
+            var effectiveSession = session
+            if forceAnonymous {
+                effectiveSession.accessToken = ""
+                syncClientId(in: &mutableQuery, clientId: XunleiConstants.webClientId)
+            }
+            syncDeviceId(in: &mutableQuery, deviceId: effectiveSession.deviceId)
 
             let first: (ok: Bool, payload: [String: Any], errorText: String)
             do {
@@ -985,42 +1061,137 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
                     query: mutableQuery,
                     method: method,
                     body: body,
-                    session: session
+                    session: effectiveSession
                 )
-            } catch let err as PanApiError where err.httpStatus == 401 && !didRefreshToken && !session.refreshToken.isEmpty {
-                didRefreshToken = true
-                let clientId = resolveClientId(accessToken: session.accessToken)
-                let dev = session.deviceId
-                let rt = session.refreshToken
-                let renewed = try await state.coalescedRefresh(key: sessionKey) { [self] in
-                    try await self.refreshTokens(refreshToken: rt, deviceId: dev, clientIdHint: clientId)
+            } catch let err as PanApiError where err.httpStatus == 401 && !forceAnonymous {
+                if didTryAuthRecovery {
+                    if allowAnonymousFallback {
+                        forceAnonymous = true
+                        captchaAttempts = 0
+                        pendingAltDeviceId = nil
+                        continue
+                    }
+                    throw err
                 }
-                session = await state.updateTokens(key: sessionKey, accessToken: renewed.accessToken, refreshToken: renewed.refreshToken)
-                notifySessionUpdated(accountId: accountId, session: session)
-                continue
+
+                didTryAuthRecovery = true
+                let clientId = resolveClientId(accessToken: session.accessToken)
+                var refreshFailureReason = err.message
+
+                if !session.refreshToken.isEmpty {
+                    let dev = session.deviceId
+                    let rt = session.refreshToken
+                    do {
+                        let renewed = try await state.coalescedRefresh(key: sessionKey) { [self] in
+                            try await self.refreshTokens(refreshToken: rt, deviceId: dev, clientIdHint: clientId)
+                        }
+                        session = await state.updateTokens(key: sessionKey, accessToken: renewed.accessToken, refreshToken: renewed.refreshToken)
+                        notifySessionUpdated(accountId: accountId, session: session)
+                        continue
+                    } catch {
+                        refreshFailureReason = error.localizedDescription
+                    }
+                }
+
+                if let refresher = currentCaptchaRefresher() {
+                    let req = XunleiCaptchaFetchRequest(
+                        clientId: clientId,
+                        accessToken: session.accessToken,
+                        refreshToken: session.refreshToken,
+                        userId: resolveUserId(accessToken: session.accessToken),
+                        preferFreshTokens: true
+                    )
+                    if let webRes = await state.coalescedCaptcha(key: sessionKey, operation: {
+                        await refresher(req)
+                    }) {
+                        let newAt = (webRes.accessToken?.isEmpty == false && webRes.accessToken != session.accessToken)
+                            ? webRes.accessToken
+                            : nil
+                        let newRt = (webRes.refreshToken?.isEmpty == false && webRes.refreshToken != session.refreshToken)
+                            ? webRes.refreshToken
+                            : nil
+                        let hadUpdate = !webRes.captchaToken.isEmpty
+                            || (webRes.primaryDeviceId?.isEmpty == false)
+                            || newAt != nil
+                            || newRt != nil
+                        if hadUpdate {
+                            session = await state.updateCaptcha(
+                                key: sessionKey,
+                                token: webRes.captchaToken,
+                                deviceId: webRes.primaryDeviceId,
+                                accessToken: newAt,
+                                refreshToken: newRt
+                            )
+                            syncDeviceId(in: &mutableQuery, deviceId: session.deviceId)
+                            notifySessionUpdated(accountId: accountId, session: session)
+                        }
+                        if newAt != nil {
+                            captchaAttempts = 0
+                            pendingAltDeviceId = nil
+                            continue
+                        }
+                        if let newRt {
+                            let dev = session.deviceId
+                            if let renewed = try? await state.coalescedRefresh(key: sessionKey, operation: { [self] in
+                                try await self.refreshTokens(refreshToken: newRt, deviceId: dev, clientIdHint: clientId)
+                            }) {
+                                session = await state.updateTokens(key: sessionKey, accessToken: renewed.accessToken, refreshToken: renewed.refreshToken)
+                                notifySessionUpdated(accountId: accountId, session: session)
+                                captchaAttempts = 0
+                                pendingAltDeviceId = nil
+                                continue
+                            }
+                        }
+                    }
+                }
+
+                if allowAnonymousFallback {
+                    forceAnonymous = true
+                    captchaAttempts = 0
+                    pendingAltDeviceId = nil
+                    continue
+                }
+                throw PanApiError(
+                    "迅雷登录态已过期，请前往「登录」页重新登录迅雷云盘（\(refreshFailureReason)）",
+                    code: "token_expired",
+                    httpStatus: 401
+                )
             }
 
             if first.ok {
                 return first.payload
             }
 
+            // Fallback: web stores two distinct deviceIds (localStorage vs Cookie)
+            if let alt = pendingAltDeviceId, !alt.isEmpty, alt != session.deviceId {
+                pendingAltDeviceId = nil
+                session = await state.updateDeviceId(key: sessionKey, deviceId: alt)
+                syncDeviceId(in: &mutableQuery, deviceId: session.deviceId)
+                notifySessionUpdated(accountId: accountId, session: session)
+                continue
+            }
+
+            if captchaAttempts >= 1 {
+                throw PanApiError("迅雷云盘要求验证码，刷新后仍失败：\(first.errorText.prefix(200))")
+            }
+            captchaAttempts += 1
+
             // Captcha required / invalid: branch strictly by token client_id family (upstream XunleiClient.cs:1358-1422)
-            let clientId = resolveClientId(accessToken: session.accessToken)
-            let isAppToken = (clientId == XunleiConstants.appClientId)
+            let effClientId = forceAnonymous ? XunleiConstants.webClientId : resolveClientId(accessToken: effectiveSession.accessToken)
+            let isAppToken = !forceAnonymous && (effClientId == XunleiConstants.appClientId)
             let path = URL(string: url)?.path ?? "/"
             let action = "\(method):\(path)"
 
             var freshCaptcha: String?
-            var altDeviceId: String?
             var lastAppCaptchaError: String?
 
             if isAppToken {
                 do {
                     freshCaptcha = try await initCaptcha(
                         action: action,
-                        accessToken: session.accessToken,
-                        deviceId: session.deviceId,
-                        currentCaptcha: session.captchaToken
+                        accessToken: effectiveSession.accessToken,
+                        deviceId: effectiveSession.deviceId,
+                        currentCaptcha: effectiveSession.captchaToken
                     )
                     session = await state.updateCaptcha(key: sessionKey, token: freshCaptcha!)
                     notifySessionUpdated(accountId: accountId, session: session)
@@ -1031,24 +1202,28 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
 
             if freshCaptcha == nil, let refresher = currentCaptchaRefresher() {
                 let req = XunleiCaptchaFetchRequest(
-                    clientId: clientId,
-                    accessToken: session.accessToken,
-                    refreshToken: session.refreshToken,
-                    userId: resolveUserId(accessToken: session.accessToken)
+                    clientId: effClientId,
+                    accessToken: effectiveSession.accessToken,
+                    refreshToken: forceAnonymous ? "" : effectiveSession.refreshToken,
+                    userId: forceAnonymous ? "" : resolveUserId(accessToken: effectiveSession.accessToken)
                 )
                 if let webRes = await state.coalescedCaptcha(key: sessionKey, operation: {
                     await refresher(req)
                 }), !webRes.captchaToken.isEmpty {
                     freshCaptcha = webRes.captchaToken
+                    let syncAt = (!forceAnonymous && webRes.accessToken?.isEmpty == false) ? webRes.accessToken : nil
+                    let syncRt = (!forceAnonymous && webRes.refreshToken?.isEmpty == false) ? webRes.refreshToken : nil
                     session = await state.updateCaptcha(
                         key: sessionKey,
                         token: webRes.captchaToken,
-                        deviceId: webRes.primaryDeviceId
+                        deviceId: webRes.primaryDeviceId,
+                        accessToken: syncAt,
+                        refreshToken: syncRt
                     )
                     syncDeviceId(in: &mutableQuery, deviceId: session.deviceId)
                     notifySessionUpdated(accountId: accountId, session: session)
                     if let alt = webRes.altDeviceId, !alt.isEmpty, alt != session.deviceId {
-                        altDeviceId = alt
+                        pendingAltDeviceId = alt
                     }
                 }
             }
@@ -1057,9 +1232,9 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
                 do {
                     freshCaptcha = try await initCaptcha(
                         action: action,
-                        accessToken: session.accessToken,
-                        deviceId: session.deviceId,
-                        currentCaptcha: session.captchaToken
+                        accessToken: effectiveSession.accessToken,
+                        deviceId: effectiveSession.deviceId,
+                        currentCaptcha: effectiveSession.captchaToken
                     )
                     session = await state.updateCaptcha(key: sessionKey, token: freshCaptcha!)
                     notifySessionUpdated(accountId: accountId, session: session)
@@ -1075,36 +1250,7 @@ public final class XunleiProvider: PanProvider, @unchecked Sendable {
                 throw PanApiError("迅雷云盘要求验证码，但自动申请 captcha_token 失败：\(first.errorText.prefix(200))")
             }
 
-            let second = try await sendOnce(
-                url: url,
-                query: mutableQuery,
-                method: method,
-                body: body,
-                session: session
-            )
-            if second.ok {
-                return second.payload
-            }
-
-            // Fallback: web stores two distinct deviceIds (localStorage vs Cookie)
-            if let alt = altDeviceId, !alt.isEmpty, alt != session.deviceId {
-                session = await state.updateDeviceId(key: sessionKey, deviceId: alt)
-                syncDeviceId(in: &mutableQuery, deviceId: session.deviceId)
-                notifySessionUpdated(accountId: accountId, session: session)
-                let third = try await sendOnce(
-                    url: url,
-                    query: mutableQuery,
-                    method: method,
-                    body: body,
-                    session: session
-                )
-                if third.ok {
-                    return third.payload
-                }
-                throw PanApiError("迅雷云盘要求验证码，切换备用设备号重试后仍失败：\(third.errorText.prefix(200))")
-            }
-
-            throw PanApiError("迅雷云盘要求验证码，刷新后仍失败：\(second.errorText.prefix(200))")
+            continue
         }
     }
 

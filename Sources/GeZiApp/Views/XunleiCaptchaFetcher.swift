@@ -60,7 +60,7 @@ public final class XunleiCaptchaFetcher {
         cfg.websiteDataStore = XunleiWebStore.makeDataStore()
 
         let contentController = WKUserContentController()
-        if !request.accessToken.isEmpty, let seedScript = Self.buildSeedScript(request: request) {
+        if !request.preferFreshTokens, !request.accessToken.isEmpty, let seedScript = Self.buildSeedScript(request: request) {
             contentController.addUserScript(WKUserScript(
                 source: seedScript,
                 injectionTime: .atDocumentStart,
@@ -95,7 +95,9 @@ public final class XunleiCaptchaFetcher {
             ? XunleiConstants.webClientId
             : request.clientId.trimmingCharacters(in: .whitespacesAndNewlines)
         let deadline = Date().addingTimeInterval(Self.maxWaitSeconds)
+        let tokenWaitDeadline = Date().addingTimeInterval(8.0)
         var askedReload = false
+        var lastTokenProbe: StorageProbeResult?
 
         while Date() < deadline {
             if WebLoginWindowController.shared.isXunleiLoginWindowOpen {
@@ -107,6 +109,12 @@ public final class XunleiCaptchaFetcher {
                 continue
             }
 
+            let gotFresherToken = !probe.accessToken.isEmpty && probe.accessToken != request.accessToken
+            let gotFresherRefresh = !probe.refreshToken.isEmpty && probe.refreshToken != request.refreshToken
+            if gotFresherToken || gotFresherRefresh {
+                lastTokenProbe = probe
+            }
+
             switch probe.state {
             case "expired":
                 if !askedReload, !probe.key.isEmpty {
@@ -116,6 +124,9 @@ public final class XunleiCaptchaFetcher {
                 }
             case "ok":
                 guard probe.token.count >= 16 else { continue }
+                if request.preferFreshTokens && !gotFresherToken && !gotFresherRefresh && Date() < tokenWaitDeadline {
+                    continue
+                }
                 var rawCookieDev = probe.cookieDeviceId
                 if rawCookieDev.isEmpty {
                     rawCookieDev = await Self.readStoreCookieDeviceId(webView: wv)
@@ -129,11 +140,52 @@ public final class XunleiCaptchaFetcher {
                 return XunleiWebCaptchaResult(
                     captchaToken: probe.token,
                     primaryDeviceId: primary,
-                    altDeviceId: alt
+                    altDeviceId: alt,
+                    accessToken: probe.accessToken.isEmpty ? nil : probe.accessToken,
+                    refreshToken: probe.refreshToken.isEmpty ? nil : probe.refreshToken
                 )
             default:
+                if request.preferFreshTokens && (gotFresherToken || gotFresherRefresh) && Date() >= tokenWaitDeadline {
+                    var rawCookieDev = probe.cookieDeviceId
+                    if rawCookieDev.isEmpty {
+                        rawCookieDev = await Self.readStoreCookieDeviceId(webView: wv)
+                    }
+                    let normCookieDev = XunleiProtocol.normalizeCookieDeviceId(rawCookieDev)
+                    let localDev = probe.deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let primary: String? = !localDev.isEmpty ? localDev : normCookieDev
+                    let alt: String? = (!localDev.isEmpty && normCookieDev != nil && normCookieDev != localDev)
+                        ? normCookieDev
+                        : nil
+                    return XunleiWebCaptchaResult(
+                        captchaToken: "",
+                        primaryDeviceId: primary,
+                        altDeviceId: alt,
+                        accessToken: probe.accessToken.isEmpty ? nil : probe.accessToken,
+                        refreshToken: probe.refreshToken.isEmpty ? nil : probe.refreshToken
+                    )
+                }
                 continue
             }
+        }
+
+        if request.preferFreshTokens, let probe = lastTokenProbe {
+            var rawCookieDev = probe.cookieDeviceId
+            if rawCookieDev.isEmpty {
+                rawCookieDev = await Self.readStoreCookieDeviceId(webView: wv)
+            }
+            let normCookieDev = XunleiProtocol.normalizeCookieDeviceId(rawCookieDev)
+            let localDev = probe.deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let primary: String? = !localDev.isEmpty ? localDev : normCookieDev
+            let alt: String? = (!localDev.isEmpty && normCookieDev != nil && normCookieDev != localDev)
+                ? normCookieDev
+                : nil
+            return XunleiWebCaptchaResult(
+                captchaToken: probe.state == "ok" && probe.token.count >= 16 ? probe.token : "",
+                primaryDeviceId: primary,
+                altDeviceId: alt,
+                accessToken: probe.accessToken.isEmpty ? nil : probe.accessToken,
+                refreshToken: probe.refreshToken.isEmpty ? nil : probe.refreshToken
+            )
         }
 
         return nil
@@ -145,6 +197,8 @@ public final class XunleiCaptchaFetcher {
         let token: String
         let deviceId: String
         let cookieDeviceId: String
+        let accessToken: String
+        let refreshToken: String
     }
 
     private static func buildSeedScript(request: XunleiCaptchaFetchRequest) -> String? {
@@ -240,13 +294,75 @@ public final class XunleiCaptchaFetcher {
                         }
                     }
                 } catch (e) {}
+
+                function parseObj(v) {
+                    if (!v) return null;
+                    if (typeof v === 'object') return v;
+                    try { return JSON.parse(String(v)); } catch (e) { return null; }
+                }
+                function deep(o, d) {
+                    if (!o || typeof o !== 'object' || d > 2) return o;
+                    if (o.access_token || o.accessToken || o.token) return o;
+                    var nests = ['value', 'data', 'credentials', 'token', 'auth'];
+                    for (var n = 0; n < nests.length; n++) {
+                        if (o[nests[n]]) {
+                            var inner = parseObj(o[nests[n]]);
+                            if (inner) {
+                                var got = deep(inner, d + 1);
+                                if (got && (got.access_token || got.accessToken || got.token)) return got;
+                            }
+                        }
+                    }
+                    return o;
+                }
+                function pickStr(o, ks) {
+                    if (!o) return '';
+                    for (var i = 0; i < ks.length; i++) {
+                        var v = o[ks[i]];
+                        if (typeof v === 'string' && v.trim()) return v.trim();
+                    }
+                    return '';
+                }
+                var outAt = '';
+                var outRt = '';
+                try {
+                    var primaryCid = cids[0] || '';
+                    var sub = (localStorage.getItem('current_sub') || '').trim();
+                    var credKeys = [];
+                    if (primaryCid && sub) credKeys.push('credentials_' + primaryCid + '@' + sub);
+                    if (primaryCid) credKeys.push('credentials_' + primaryCid);
+                    var webCid = cids[1] || '';
+                    if (webCid && webCid !== primaryCid) {
+                        if (sub) credKeys.push('credentials_' + webCid + '@' + sub);
+                        credKeys.push('credentials_' + webCid);
+                    }
+                    var credObj = null;
+                    for (var ck = 0; ck < credKeys.length; ck++) {
+                        var p = deep(parseObj(localStorage.getItem(credKeys[ck])), 0);
+                        if (p && pickStr(p, ['access_token', 'accessToken', 'token'])) { credObj = p; break; }
+                    }
+                    if (!credObj) {
+                        for (var sk = 0; sk < localStorage.length; sk++) {
+                            var lk2 = String(localStorage.key(sk) || '');
+                            var lower2 = lk2.toLowerCase();
+                            if (lower2.indexOf('credential') < 0 && lower2.indexOf('xunlei') < 0) continue;
+                            var p2 = deep(parseObj(localStorage.getItem(lk2)), 0);
+                            if (p2 && pickStr(p2, ['access_token', 'accessToken', 'token'])) { credObj = p2; break; }
+                        }
+                    }
+                    if (credObj) {
+                        outAt = pickStr(credObj, ['access_token', 'accessToken', 'token']);
+                        outRt = pickStr(credObj, ['refresh_token', 'refreshToken']);
+                    }
+                } catch (e) {}
+
                 if (foundToken) {
-                    return JSON.stringify({ state: 'ok', key: foundKey, token: foundToken, deviceId: dev, cookieDeviceId: cdev });
+                    return JSON.stringify({ state: 'ok', key: foundKey, token: foundToken, deviceId: dev, cookieDeviceId: cdev, accessToken: outAt, refreshToken: outRt });
                 }
                 if (expiredKey) {
-                    return JSON.stringify({ state: 'expired', key: expiredKey, token: '', deviceId: dev, cookieDeviceId: cdev });
+                    return JSON.stringify({ state: 'expired', key: expiredKey, token: '', deviceId: dev, cookieDeviceId: cdev, accessToken: outAt, refreshToken: outRt });
                 }
-                return JSON.stringify({ state: 'missing', key: '', token: '', deviceId: dev, cookieDeviceId: cdev });
+                return JSON.stringify({ state: 'missing', key: '', token: '', deviceId: dev, cookieDeviceId: cdev, accessToken: outAt, refreshToken: outRt });
             } catch (e) {
                 return '';
             }
@@ -265,7 +381,9 @@ public final class XunleiCaptchaFetcher {
             key: (json["key"] as? String) ?? "",
             token: (json["token"] as? String) ?? "",
             deviceId: (json["deviceId"] as? String) ?? "",
-            cookieDeviceId: (json["cookieDeviceId"] as? String) ?? ""
+            cookieDeviceId: (json["cookieDeviceId"] as? String) ?? "",
+            accessToken: (json["accessToken"] as? String) ?? "",
+            refreshToken: (json["refreshToken"] as? String) ?? ""
         )
     }
 
